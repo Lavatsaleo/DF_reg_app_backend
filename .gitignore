@@ -9,3 +9,6 @@ Accounts.txt
 /local/
 # Reference documents shared by the programme team (not part of the app)
 Working files/
+
+# SSH keys for the AWS server: private keys must never be committed
+ssh-keys/
