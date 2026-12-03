@@ -1712,6 +1712,8 @@ async function submitRegistration(req, res) {
           applicantId: createdApplicant.id,
           tx,
           assignedByType: "SYSTEM",
+          // Screened moments ago in this request.
+          checkEligibility: false,
           reason: "Digital Entrepreneurship application moved directly to committee review because this pathway does not require the Basic IT skills test.",
         });
 

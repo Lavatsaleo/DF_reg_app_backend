@@ -1,5 +1,6 @@
 const prisma = require("../config/prisma");
 const { normalizeCountry } = require("../utils/countryAccess");
+const { ensureEligibleForCommittee } = require("./committeeEligibility.service");
 
 const READY_FOR_COMMITTEE_STATUS = "SKILLS_TEST_COMPLETED_PENDING_REVIEW";
 const PENDING_ASSIGNMENT_STATUSES = ["ASSIGNED", "IN_REVIEW"];
@@ -85,6 +86,8 @@ async function assignApplicantToLeastLoadedMember({
   assignedByType = "SYSTEM",
   assignedByMemberId = null,
   reason = "Automatically assigned after Basic IT skills test completion.",
+  // Re-check eligibility against the current rules first. Off only where it was just checked.
+  checkEligibility = true,
 } = {}) {
   if (!applicantId) return null;
 
@@ -102,6 +105,12 @@ async function assignApplicantToLeastLoadedMember({
   });
 
   if (!applicant) return null;
+
+  // Nobody who is not eligible reaches a reviewer; they are moved to the "Not eligible" list instead.
+  if (checkEligibility) {
+    const check = await ensureEligibleForCommittee(applicant, db);
+    if (!check.eligible) return null;
+  }
 
   const applicantCountry = normalizeCountry(applicant.country);
   const member = await selectLeastLoadedMember(db, applicantCountry);

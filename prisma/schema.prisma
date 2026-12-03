@@ -680,6 +680,13 @@ model CommitteeAssignment {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
+  /*
+    The reviewer's ranking of this applicant among their own assigned applicants in the same
+    pathway (1 = strongest), set on the Review and ranking table.
+  */
+  reviewerRank Int?
+  rankedAt     DateTime?
+
   applicant       Applicant       @relation(fields: [applicantId], references: [id], onDelete: Cascade)
   committeeMember CommitteeMember @relation("AssignedCommitteeMember", fields: [committeeMemberId], references: [id], onDelete: Restrict)
   assignedByMember CommitteeMember? @relation("AssignmentCreatedBy", fields: [assignedByMemberId], references: [id], onDelete: SetNull)

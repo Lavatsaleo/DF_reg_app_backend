@@ -15,6 +15,11 @@ const {
   normalizeAssignmentStatus,
 } = require("../services/committeeAssignment.service");
 const { normalizeEmail, normalizeContactNumber } = require("../utils/normalizers");
+const { QUESTION_SETS } = require("../data/applicationFormQuestions");
+const {
+  describeIneligibilityReasons,
+  removeIneligibleFromCommittee,
+} = require("../services/committeeEligibility.service");
 const { getAttemptPassMark } = require("../data/basicSkillsTestQuestions");
 const { hashPassword, getNewPasswordProblem } = require("../utils/passwordUtils");
 const { sendPasswordResetLink } = require("../services/passwordReset.service");
@@ -912,6 +917,7 @@ async function updateCommitteeMember(req, res) {
 
 async function getCommitteeOverview(req, res) {
   try {
+    await removeIneligibleFromCommittee({ country: getRequestedCountry(req.user, req.query.country) });
     const applicantCountryFilter = getRequestedApplicantCountryFilter(req.user, req.query.country);
     const memberCountryFilter = getRequestedCommitteeMemberCountryFilter(req.user, req.query.country);
     const assignmentWhere = Object.keys(applicantCountryFilter).length
@@ -1067,8 +1073,266 @@ async function getBlindReviewApplication(req, res) {
   }
 }
 
+/*
+ * Review and ranking: a spreadsheet-style table of a reviewer's assigned applicants, one row per
+ * applicant and one column per application question, with the reviewer's ranking in the last
+ * column. Rows are anonymous: identifying questions are left out and free text is redacted, as in
+ * the single-application review. Committee members see only their own assignments.
+ */
+const RANKING_PATHWAYS = ["PHYSICAL_ACADEMY", "VIRTUAL_ACADEMY", "DIGITAL_ENTREPRENEURSHIP"];
+
+function getReviewTableColumns(pathway) {
+  const seen = new Set();
+  return (QUESTION_SETS[pathway] || [])
+    .filter((question) => !question.hiddenFromApplicant && !isIdentifyingQuestionCode(question.questionCode))
+    .filter((question) => {
+      if (seen.has(question.questionCode)) return false;
+      seen.add(question.questionCode);
+      return true;
+    })
+    .map((question) => ({
+      code: question.questionCode,
+      number: question.questionNumber || null,
+      label: question.questionText,
+      section: question.section || "",
+    }));
+}
+
+function formatTableAnswer(value) {
+  if (Array.isArray(value)) return value.filter((item) => item !== null && item !== "").join("; ");
+  if (value === null || value === undefined) return "";
+  return String(value);
+}
+
+// Committee members rank their own assignments; everyone else in scope can look but not rank.
+function getReviewTableAssignmentWhere(req, pathway) {
+  const where = { applicant: { ...getRequestedApplicantCountryFilter(req.user, req.query.country) } };
+  if (pathway) where.applicant.pathway = pathway;
+  if (isCommitteeMemberUser(req)) where.committeeMemberId = getUserCommitteeMemberId(req);
+  return where;
+}
+
+async function getReviewTable(req, res) {
+  try {
+    if (!requireLinkedCommitteeMember(req, res)) return null;
+
+    await removeIneligibleFromCommittee({ country: getRequestedCountry(req.user, req.query.country) });
+
+    const memberId = toSafeString(req.query.memberId);
+    const baseWhere = getReviewTableAssignmentWhere(req, null);
+    if (!isCommitteeMemberUser(req) && memberId) {
+      const member = await prisma.committeeMember.findUnique({ where: { id: memberId } });
+      if (!member || !canAccessCountry(req.user, member.country)) {
+        return res.status(403).json({ success: false, message: "You can only view committee members from your assigned country." });
+      }
+      baseWhere.committeeMemberId = memberId;
+    }
+
+    const pathwayCounts = await prisma.committeeAssignment.findMany({
+      where: baseWhere,
+      select: { applicant: { select: { pathway: true } } },
+    });
+    const counts = RANKING_PATHWAYS.reduce((acc, item) => ({ ...acc, [item]: 0 }), {});
+    for (const row of pathwayCounts) {
+      if (counts[row.applicant?.pathway] !== undefined) counts[row.applicant.pathway] += 1;
+    }
+
+    const requestedPathway = toSafeString(req.query.pathway).toUpperCase();
+    const pathway = RANKING_PATHWAYS.includes(requestedPathway)
+      ? requestedPathway
+      : RANKING_PATHWAYS.find((item) => counts[item] > 0) || RANKING_PATHWAYS[0];
+
+    const assignments = await prisma.committeeAssignment.findMany({
+      where: { ...baseWhere, applicant: { ...baseWhere.applicant, pathway } },
+      include: {
+        applicant: {
+          include: { skillsTestAttempts: { orderBy: { submittedAt: "desc" }, take: 1 } },
+        },
+        committeeMember: true,
+        review: true,
+      },
+      orderBy: { assignedAt: "asc" },
+      take: 1000,
+    });
+    // Ranked applicants first, in rank order; then unranked ones in the order they were assigned.
+    assignments.sort((a, b) => (a.reviewerRank ?? Infinity) - (b.reviewerRank ?? Infinity));
+
+    const columns = getReviewTableColumns(pathway);
+    const columnCodes = new Set(columns.map((column) => column.code));
+    const responses = assignments.length
+      ? await prisma.registrationResponse.findMany({
+          where: {
+            applicantId: { in: assignments.map((assignment) => assignment.applicantId) },
+            questionCode: { in: [...columnCodes] },
+            OR: [{ formContext: "APPLICATION" }, { formContext: null }],
+          },
+        })
+      : [];
+    const applicantsById = new Map(assignments.map((assignment) => [assignment.applicantId, assignment.applicant]));
+    const answersByApplicant = new Map();
+    for (const response of responses) {
+      if (!answersByApplicant.has(response.applicantId)) answersByApplicant.set(response.applicantId, {});
+      answersByApplicant.get(response.applicantId)[response.questionCode] = formatTableAnswer(
+        getBlindReviewResponseValue(response, applicantsById.get(response.applicantId))
+      );
+    }
+
+    const userMemberId = getUserCommitteeMemberId(req);
+    const rows = assignments.map((assignment) => {
+      const applicant = assignment.applicant;
+      return {
+        assignmentId: assignment.id,
+        reference: getAnonymousApplicantReference(applicant),
+        status: assignment.status,
+        decision: assignment.review?.decision || null,
+        decisionLabel: assignment.review ? REVIEW_DECISION_LABELS[assignment.review.decision] || assignment.review.decision : null,
+        ageAtApplication: applicant.ageAtApplication,
+        skillsTest: summarizeSkillsTest(applicant),
+        reviewer: isCommitteeMemberUser(req) ? null : assignment.committeeMember?.fullName || null,
+        rank: assignment.reviewerRank,
+        rankedAt: assignment.rankedAt,
+        canRank: Boolean(userMemberId) && assignment.committeeMemberId === userMemberId,
+        answers: answersByApplicant.get(applicant.id) || {},
+      };
+    });
+
+    return res.json({
+      success: true,
+      pathway,
+      pathwayCounts: counts,
+      columns,
+      rows,
+      canRank: rows.some((row) => row.canRank),
+      note: "Names, contacts, ID numbers, date of birth and exact location are hidden. Free text is redacted where possible.",
+    });
+  } catch (error) {
+    console.error("Load review table error:", error);
+    return res.status(500).json({ success: false, message: "Unable to load the review and ranking table." });
+  }
+}
+
+/*
+ * Saves a reviewer's ranking of their assigned applicants in one pathway. Body:
+ * { pathway, ranks: [{ assignmentId, rank }] } where rank is 1..N (N = their applicants in that
+ * pathway) or null to clear it. Each rank can be used once.
+ */
+async function saveReviewRanks(req, res) {
+  try {
+    const memberId = getUserCommitteeMemberId(req);
+    if (!memberId) {
+      return res.status(403).json({ success: false, message: "Only committee members can rank the applicants assigned to them." });
+    }
+
+    const pathway = toSafeString(req.body?.pathway).toUpperCase();
+    const submitted = Array.isArray(req.body?.ranks) ? req.body.ranks : null;
+    if (!RANKING_PATHWAYS.includes(pathway) || !submitted || submitted.length > 1000) {
+      return res.status(400).json({ success: false, message: "Send the pathway and the list of rankings to save." });
+    }
+
+    const own = await prisma.committeeAssignment.findMany({
+      where: { committeeMemberId: memberId, applicant: { pathway } },
+      select: { id: true, reviewerRank: true, applicant: { select: { country: true } } },
+    });
+    const ownById = new Map(own.map((assignment) => [assignment.id, assignment]));
+    const nextRanks = new Map(own.map((assignment) => [assignment.id, assignment.reviewerRank]));
+
+    for (const item of submitted) {
+      const assignment = ownById.get(toSafeString(item?.assignmentId));
+      if (!assignment || !canAccessCountry(req.user, assignment.applicant?.country)) {
+        return res.status(403).json({ success: false, message: "You can only rank applicants assigned to you." });
+      }
+      const rank = item.rank === null || item.rank === "" || item.rank === undefined ? null : Number(item.rank);
+      if (rank !== null && (!Number.isInteger(rank) || rank < 1 || rank > own.length)) {
+        return res.status(400).json({ success: false, message: `Each ranking must be a whole number from 1 to ${own.length}.` });
+      }
+      nextRanks.set(assignment.id, rank);
+    }
+
+    const used = new Map();
+    for (const [, rank] of nextRanks) {
+      if (rank === null || rank === undefined) continue;
+      used.set(rank, (used.get(rank) || 0) + 1);
+    }
+    const duplicates = [...used].filter(([, count]) => count > 1).map(([rank]) => rank).sort((a, b) => a - b);
+    if (duplicates.length) {
+      return res.status(400).json({
+        success: false,
+        message: `Each ranking can be given to one applicant only. Used more than once: ${duplicates.join(", ")}.`,
+        duplicateRanks: duplicates,
+      });
+    }
+
+    const changed = own.filter((assignment) => (nextRanks.get(assignment.id) ?? null) !== (assignment.reviewerRank ?? null));
+    const now = new Date();
+    await prisma.$transaction(
+      changed.map((assignment) =>
+        prisma.committeeAssignment.update({
+          where: { id: assignment.id },
+          data: { reviewerRank: nextRanks.get(assignment.id) ?? null, rankedAt: nextRanks.get(assignment.id) ? now : null },
+        })
+      )
+    );
+
+    const ranked = [...nextRanks.values()].filter((rank) => rank !== null && rank !== undefined).length;
+    return res.json({
+      success: true,
+      message: changed.length
+        ? `Ranking saved. ${ranked} of ${own.length} applicant${own.length === 1 ? "" : "s"} ranked.`
+        : "No changes to save.",
+      ranks: [...nextRanks].map(([assignmentId, rank]) => ({ assignmentId, rank: rank ?? null })),
+    });
+  } catch (error) {
+    console.error("Save review ranks error:", error);
+    return res.status(500).json({ success: false, message: "Unable to save the ranking." });
+  }
+}
+
+/*
+ * Applicants who are not eligible, with every reason in point form. Covers people found not eligible
+ * when they applied and people moved out of committee review by the eligibility re-check.
+ */
+async function listIneligibleApplicants(req, res) {
+  try {
+    await removeIneligibleFromCommittee({ country: getRequestedCountry(req.user, req.query.country) });
+
+    const applicantCountryFilter = getRequestedApplicantCountryFilter(req.user, req.query.country);
+    const pathway = toSafeString(req.query.pathway).toUpperCase();
+    const applicants = await prisma.applicant.findMany({
+      where: {
+        ...applicantCountryFilter,
+        status: "INELIGIBLE",
+        ...(RANKING_PATHWAYS.includes(pathway) ? { pathway } : {}),
+      },
+      orderBy: { updatedAt: "desc" },
+      take: 1000,
+    });
+
+    return res.json({
+      success: true,
+      applicants: applicants.map((applicant) => {
+        const removed = applicant.eligibilityDetails?.removedFromCommittee || null;
+        return {
+          ...summarizeApplicant(applicant, req.user),
+          reasons: describeIneligibilityReasons(applicant),
+          source: removed ? "REMOVED_FROM_COMMITTEE" : "AT_APPLICATION",
+          sourceLabel: removed
+            ? removed.hadOpenReview ? "Removed from committee review" : "Stopped before committee review"
+            : "Not eligible when they applied",
+          decidedAt: removed?.at || applicant.screenedAt || applicant.createdAt,
+          emailStatus: applicant.rejectionEmailStatus || null,
+        };
+      }),
+    });
+  } catch (error) {
+    console.error("List ineligible applicants error:", error);
+    return res.status(500).json({ success: false, message: "Unable to load applicants who are not eligible." });
+  }
+}
+
 async function listCommitteeAssignments(req, res) {
   try {
+    await removeIneligibleFromCommittee({ country: getRequestedCountry(req.user, req.query.country) });
+
     const status = req.query.status ? normalizeAssignmentStatus(req.query.status) : null;
     const memberId = toSafeString(req.query.memberId);
     const search = toSafeString(req.query.search).toLowerCase();
@@ -1122,6 +1386,7 @@ async function listCommitteeAssignments(req, res) {
 
 async function listUnassignedReadyApplicants(req, res) {
   try {
+    await removeIneligibleFromCommittee({ country: getRequestedCountry(req.user, req.query.country) });
     const applicantCountryFilter = getRequestedApplicantCountryFilter(req.user, req.query.country);
     const applicants = await prisma.applicant.findMany({
       where: {
@@ -1214,6 +1479,14 @@ async function assignSingleApplicant(req, res) {
     });
 
     if (!assignment) {
+      const current = await prisma.applicant.findUnique({ where: { id: applicantId } });
+      if (current?.status === "INELIGIBLE") {
+        return res.status(409).json({
+          success: false,
+          message: "This applicant is not eligible under the current pathway rules, so they were moved to the Not eligible list instead of being assigned.",
+          reasons: describeIneligibilityReasons(current),
+        });
+      }
       return res.status(409).json({
         success: false,
         message: `No active committee member is available for ${applicant.country || "this applicant's country"}.`,
@@ -1718,4 +1991,7 @@ module.exports = {
   startReview,
   submitCommitteeReview,
   listSelectedParticipantsReport,
+  getReviewTable,
+  saveReviewRanks,
+  listIneligibleApplicants,
 };

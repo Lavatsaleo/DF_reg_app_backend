@@ -16,6 +16,9 @@ const {
   submitCommitteeReview,
   listNotSelectedReasons,
   listSelectedParticipantsReport,
+  getReviewTable,
+  saveReviewRanks,
+  listIneligibleApplicants,
 } = require("../controllers/committee.controller");
 const { requireAuth, requireRoles } = require("../middleware/auth.middleware");
 const { rateLimits } = require("../middleware/security.middleware");
@@ -33,6 +36,9 @@ router.post("/members/:memberId/password-reset", rateLimits.adminPasswordReset, 
 
 router.get("/not-selected-reasons", listNotSelectedReasons);
 router.get("/assignments", listCommitteeAssignments);
+router.get("/review-table", getReviewTable);
+router.put("/review-table/ranks", saveReviewRanks);
+router.get("/ineligible", requireRoles("ADMIN", "COUNTRY_ADMIN", "COMMITTEE_CHAIRPERSON"), listIneligibleApplicants);
 router.get("/assignments/:assignmentId/application", getBlindReviewApplication);
 router.get("/selected-report", requireRoles("ADMIN", "COMMITTEE_CHAIRPERSON"), listSelectedParticipantsReport);
 router.get("/unassigned-ready", requireRoles("ADMIN", "COUNTRY_ADMIN", "COMMITTEE_CHAIRPERSON"), listUnassignedReadyApplicants);
