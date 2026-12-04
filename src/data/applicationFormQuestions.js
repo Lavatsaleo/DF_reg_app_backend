@@ -157,6 +157,21 @@ function setupQuestions(pathway) {
       hiddenFromApplicant: true,
       options: [PATHWAY_TITLES[pathway]],
     },
+    // Academies: the course and training centre the applicant chose with the "Apply for …" buttons on
+    // the country page, e.g. "Cisco Networking – University of Zambia (Lusaka)". Shown to staff and reviewers.
+    ...(["PHYSICAL_ACADEMY", "VIRTUAL_ACADEMY"].includes(pathway)
+      ? [{
+          questionNumber: null,
+          questionCode: "PREFERRED_COURSE",
+          questionText: "Course and training centre chosen",
+          section: "Application Setup",
+          responseType: "TEXT",
+          required: false,
+          hiddenFromApplicant: true,
+          options: [],
+          metadata: { showToReviewers: true },
+        }]
+      : []),
     {
       questionNumber: null,
       questionCode: "REGISTRATION_CONSENT",

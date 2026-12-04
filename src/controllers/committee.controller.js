@@ -1084,7 +1084,7 @@ const RANKING_PATHWAYS = ["PHYSICAL_ACADEMY", "VIRTUAL_ACADEMY", "DIGITAL_ENTREP
 function getReviewTableColumns(pathway) {
   const seen = new Set();
   return (QUESTION_SETS[pathway] || [])
-    .filter((question) => !question.hiddenFromApplicant && !isIdentifyingQuestionCode(question.questionCode))
+    .filter((question) => (!question.hiddenFromApplicant || question.metadata?.showToReviewers) && !isIdentifyingQuestionCode(question.questionCode))
     .filter((question) => {
       if (seen.has(question.questionCode)) return false;
       seen.add(question.questionCode);
