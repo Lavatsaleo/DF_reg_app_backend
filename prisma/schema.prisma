@@ -451,6 +451,9 @@ model BasicSkillsTestInvitation {
   expiresAt  DateTime
   emailError String? @db.Text
 
+  // True for the one replacement link an applicant may ask for themselves (valid for 24 hours).
+  requestedByApplicant Boolean @default(false)
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -527,6 +530,20 @@ model BasicSkillsTestAttempt {
   submittedAt     DateTime?
   durationSeconds Int?
   testVersion     String? @default("BASIC_IT_SKILLS_BANK_V1")
+
+  /*
+    Timer, kept on the server. startedAt: when the applicant first pressed Start.
+    timerRunningSince: when the current running period began; null while paused or not started.
+    usedSeconds: time used in earlier running periods. Remaining time = timeLimitSeconds - usedSeconds
+    - (now - timerRunningSince). draftAnswers: answers saved as the applicant goes, { questionCode: "A" }.
+  */
+  startedAt         DateTime?
+  timerRunningSince DateTime?
+  usedSeconds       Int      @default(0)
+  timeLimitSeconds  Int?
+  pauseCount        Int      @default(0)
+  timedOut          Boolean  @default(false)
+  draftAnswers      Json?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

@@ -1,16 +1,20 @@
 const prisma = require("../config/prisma");
 const {
+  BASIC_SKILLS_TEST_BLUEPRINT,
+  BASIC_SKILLS_TEST_LENGTH,
   BASIC_SKILLS_TEST_PASS_MARK,
   BASIC_SKILLS_TEST_PASSING_PERCENTAGE,
+  BASIC_SKILLS_TEST_REQUESTED_LINK_EXPIRY_HOURS,
+  BASIC_SKILLS_TEST_TIME_LIMIT_SECONDS,
   BASIC_SKILLS_TEST_VERSION,
   getAttemptPassMark,
 } = require("../data/basicSkillsTestQuestions");
+const session = require("../services/basicSkillsTestSession.service");
 const { hashToken } = require("../utils/tokenUtils");
 const {
   calculateAttemptResult,
   getOrCreateInProgressAttempt,
   toPublicQuestion,
-  validateAttemptAnswers,
 } = require("../services/basicSkillsQuestionBank.service");
 const {
   createAndSendBasicSkillsTestInvitation,
@@ -71,6 +75,7 @@ function summarizeAttempt(attempt) {
     passMark: getAttemptPassMark(attempt),
     submittedAt: attempt.submittedAt,
     durationSeconds: attempt.durationSeconds,
+    timedOut: Boolean(attempt.timedOut),
     testVersion: attempt.testVersion || BASIC_SKILLS_TEST_VERSION,
   };
 }
@@ -103,21 +108,54 @@ function buildApplicantSummary(applicant) {
   };
 }
 
-function getTestMetadata(questions) {
+const TIME_LIMIT_MINUTES = Math.round(BASIC_SKILLS_TEST_TIME_LIMIT_SECONDS / 60);
+
+function getTestMetadata() {
+  const parts = BASIC_SKILLS_TEST_BLUEPRINT.length;
   return {
     title: "Basic IT Skills Test",
     instructions:
-      `Answer all ${questions.length} questions. Each question has one correct answer and there is no time limit. Your result will be attached to your application for committee review.`,
-    totalQuestions: questions.length,
-    maxScore: questions.reduce(
-      (sum, question) => sum + Number(question.points || 1),
-      0
-    ),
+      `There are ${BASIC_SKILLS_TEST_LENGTH} questions in ${parts} parts, and you have ${TIME_LIMIT_MINUTES} minutes in total. ` +
+      "The timer starts when you press Start. After each part you can take a break: the timer stops until you continue. " +
+      "When the time runs out, the test ends and the answers you have given are submitted.",
+    totalQuestions: BASIC_SKILLS_TEST_LENGTH,
+    maxScore: BASIC_SKILLS_TEST_LENGTH,
+    partCount: parts,
+    timeLimitSeconds: BASIC_SKILLS_TEST_TIME_LIMIT_SECONDS,
     passingPercentage: BASIC_SKILLS_TEST_PASSING_PERCENTAGE,
     passMark: BASIC_SKILLS_TEST_PASS_MARK,
     testVersion: BASIC_SKILLS_TEST_VERSION,
-    randomizationMode: "domain-stratified-question-bank",
-    questions,
+    randomizationMode: "category-stratified-question-bank",
+  };
+}
+
+/*
+ * What the applicant's browser needs: timer state and remaining time (from the server clock),
+ * progress by category, and, only while the timer runs, the questions of the categories reached so far.
+ */
+function buildSession(attempt, now = new Date()) {
+  const selectedQuestions = attempt.selectedQuestions || [];
+  const drafts = session.getDraftAnswers(attempt);
+  const categories = session.getCategoryProgress(selectedQuestions, drafts);
+  const state = session.getTimerState(attempt);
+  const unlocked = session.getUnlockedQuestionCodes(categories);
+  const visible = state === "RUNNING"
+    ? selectedQuestions.filter((question) => unlocked.has(question.questionCode))
+    : [];
+  const allAnswered = session.allAnswered(categories);
+
+  return {
+    state,
+    remainingSeconds: session.getRemainingSeconds(attempt, now),
+    timeLimitSeconds: session.getTimeLimitSeconds(attempt),
+    pauseCount: attempt.pauseCount || 0,
+    canPause: state === "RUNNING" && session.canPauseNow(categories),
+    allAnswered,
+    answeredCount: categories.reduce((sum, category) => sum + category.answered, 0),
+    currentPart: allAnswered ? categories.length : session.getUnlockedCategoryCount(categories),
+    categories: categories.map(({ number, category, total, answered, complete }) => ({ number, category, total, answered, complete })),
+    questions: visible.map(toPublicQuestion),
+    answers: Object.fromEntries(visible.filter((question) => drafts[question.questionCode]).map((question) => [question.questionCode, drafts[question.questionCode]])),
   };
 }
 
@@ -233,12 +271,23 @@ async function validateInvitationToken(rawToken) {
     };
   }
 
-  if (new Date(invitation.expiresAt).getTime() < Date.now()) {
+  // A test already under way may be finished on this (newest, not cancelled) link even if the link
+  // expires meanwhile: the 45-minute timer, not the link, limits it. A paused test needs a valid link.
+  const testUnderWay = (invitation.applicant?.skillsTestAttempts || []).some(
+    (attempt) => attempt.status === "IN_PROGRESS" && attempt.timerRunningSince
+  );
+
+  if (new Date(invitation.expiresAt).getTime() < Date.now() && !testUnderWay) {
     const expiredInvitation = await markInvitationExpired(invitation);
+    const alreadyAskedForNewLink = invitation.requestedByApplicant ||
+      await prisma.basicSkillsTestInvitation.count({ where: { applicantId: invitation.applicantId, requestedByApplicant: true } }) > 0;
     return {
       allowed: false,
       statusCode: 410,
-      message: "This Basic IT skills test invitation link has expired. Please contact the project team for a new link.",
+      message: alreadyAskedForNewLink
+        ? "This Basic IT skills test link has expired. You have already used your one request for a new link, so please contact the programme team in your country."
+        : `This Basic IT skills test link has expired. You can ask for one new link from the application status page using your application reference. The new link works for ${BASIC_SKILLS_TEST_REQUESTED_LINK_EXPIRY_HOURS} hours, and you can only ask once.`,
+      canRequestNewLink: !alreadyAskedForNewLink,
       invitation: expiredInvitation,
     };
   }
@@ -252,230 +301,96 @@ async function validateInvitationToken(rawToken) {
 
 async function prepareQuestionBankAttempt({ applicant, invitation = null }) {
   const submittedAttempt = findSubmittedAttempt(applicant);
-
-  if (submittedAttempt) {
-    return {
-      alreadySubmitted: true,
-      test: getTestMetadata([]),
-      attempt: submittedAttempt,
-    };
-  }
+  if (submittedAttempt) return { alreadySubmitted: true, attempt: submittedAttempt };
 
   const preparedAttempt = await getOrCreateInProgressAttempt({
     applicantId: applicant.id,
     invitationId: invitation?.id || null,
   });
+  if (preparedAttempt.alreadySubmitted) return { alreadySubmitted: true, attempt: preparedAttempt.attempt };
 
-  if (preparedAttempt.alreadySubmitted) {
-    return {
-      alreadySubmitted: true,
-      test: getTestMetadata([]),
-      attempt: preparedAttempt.attempt,
-    };
+  // Time ran out while the applicant was away: score what was saved.
+  if (session.isOutOfTime(preparedAttempt.attempt)) {
+    const finished = await finalizeAttempt({ applicant, attempt: preparedAttempt.attempt, invitationId: invitation?.id, timedOut: true });
+    return { alreadySubmitted: true, attempt: finished.attempt, justTimedOut: true };
   }
 
-  const publicQuestions = preparedAttempt.attempt.selectedQuestions.map(toPublicQuestion);
-
-  return {
-    alreadySubmitted: false,
-    test: getTestMetadata(publicQuestions),
-    attempt: preparedAttempt.attempt,
-  };
+  return { alreadySubmitted: false, attempt: preparedAttempt.attempt };
 }
 
-async function getBasicSkillsTestQuestions(req, res) {
-  try {
-    const reference = normalizeReference(req.params.reference);
-
-    if (!reference) {
-      return res.status(400).json({
-        success: false,
-        message: "Application reference is required.",
-      });
-    }
-
-    const applicant = await findApplicantForSkillsTest(reference);
-    const accessCheck = validateApplicantCanTakeTest(applicant);
-
-    if (!accessCheck.allowed) {
-      return res.status(accessCheck.statusCode).json({
-        success: false,
-        message: accessCheck.message,
-      });
-    }
-
-    const preparedTest = await prepareQuestionBankAttempt({ applicant });
-
-    return res.json({
-      success: true,
-      alreadySubmitted: preparedTest.alreadySubmitted,
-      accessMode: "reference",
-      applicant: buildApplicantSummary(applicant),
-      invitation: summarizeInvitation(applicant.skillsTestInvitations?.[0]),
-      test: preparedTest.alreadySubmitted ? getTestMetadata([]) : preparedTest.test,
-      attempt: preparedTest.alreadySubmitted ? summarizeAttempt(preparedTest.attempt) : null,
-      message:
-        "For production use, applicants should open the Basic IT skills test using the private email invitation link.",
-    });
-  } catch (error) {
-    console.error("Get basic skills test questions error:", error);
-
-    return res.status(500).json({
-      success: false,
-      message: "Failed to load the basic IT skills test.",
-    });
-  }
-}
-
-async function getInvitationBasicSkillsTestQuestions(req, res) {
-  try {
-    const token = req.params.token;
-    const tokenCheck = await validateInvitationToken(token);
-
-    if (!tokenCheck.allowed) {
-      return res.status(tokenCheck.statusCode).json({
-        success: false,
-        message: tokenCheck.message,
-        invitation: summarizeInvitation(tokenCheck.invitation),
-      });
-    }
-
-    let invitation = tokenCheck.invitation;
-    const applicant = tokenCheck.applicant;
-    const submittedAttempt = findSubmittedAttempt(applicant);
-
-    if (!submittedAttempt && !invitation.openedAt && ["PENDING", "SENT", "EMAIL_FAILED"].includes(invitation.status)) {
-      invitation = await prisma.basicSkillsTestInvitation.update({
-        where: { id: invitation.id },
-        data: {
-          status: "OPENED",
-          openedAt: new Date(),
-        },
-      });
-    }
-
-    const preparedTest = await prepareQuestionBankAttempt({ applicant, invitation });
-
-    return res.json({
-      success: true,
-      alreadySubmitted: preparedTest.alreadySubmitted,
-      accessMode: "invitation-token",
-      applicant: buildApplicantSummary(applicant),
-      invitation: summarizeInvitation(invitation),
-      test: preparedTest.alreadySubmitted ? getTestMetadata([]) : preparedTest.test,
-      attempt: preparedTest.alreadySubmitted ? summarizeAttempt(preparedTest.attempt) : null,
-    });
-  } catch (error) {
-    console.error("Get invitation basic skills test questions error:", error);
-
-    return res.status(500).json({
-      success: false,
-      message: "Failed to load the Basic IT skills test invitation.",
-    });
-  }
-}
-
-async function createSubmittedAttempt({ applicant, invitation, submittedAnswers, durationSeconds }) {
-  const preparedAttempt = await getOrCreateInProgressAttempt({
-    applicantId: applicant.id,
-    invitationId: invitation?.id || null,
-  });
-
-  if (preparedAttempt.alreadySubmitted) {
-    return {
-      duplicate: true,
-      attempt: preparedAttempt.attempt,
-      nextStatus: applicant.status,
-    };
-  }
-
-  const attempt = preparedAttempt.attempt;
+/*
+ * Scores the attempt from the answers saved on the server and submits it. Unanswered questions score 0.
+ * Of two calls at the same moment (e.g. the browser's submit and the timer running out), only one scores.
+ */
+async function finalizeAttempt({ applicant, attempt, invitationId = null, timedOut = false }) {
   const selectedQuestions = attempt.selectedQuestions || [];
-  const validation = validateAttemptAnswers(selectedQuestions, submittedAnswers);
-
-  if (!validation.valid) {
-    return {
-      validationError: true,
-      missingAnswers: validation.missingAnswers,
-      unknownAnswers: validation.unknownAnswers,
-    };
-  }
-
-  const result = calculateAttemptResult(selectedQuestions, submittedAnswers);
-  // A score below the pass mark is flagged for committee follow-up; it never rejects the applicant automatically.
-  const passed = result.score >= BASIC_SKILLS_TEST_PASS_MARK;
   const nextStatus = REVIEW_TERMINAL_STATUSES.includes(applicant.status)
     ? applicant.status
     : "SKILLS_TEST_COMPLETED_PENDING_REVIEW";
 
   const transactionResult = await prisma.$transaction(async (tx) => {
-    const currentAttempt = await tx.basicSkillsTestAttempt.findUnique({
-      where: { id: attempt.id },
-      include: getAttemptInclude(),
-    });
-
-    if (!currentAttempt || currentAttempt.status === "SUBMITTED") {
-      return {
-        duplicate: true,
-        attempt: currentAttempt,
-        assignment: null,
-      };
-    }
-
     // Claim the attempt in one conditional update: of two submissions sent together, only one is scored.
     const claimed = await tx.basicSkillsTestAttempt.updateMany({
       where: { id: attempt.id, status: { not: "SUBMITTED" } },
       data: { status: "SUBMITTED" },
     });
     if (claimed.count !== 1) {
-      return { duplicate: true, attempt: currentAttempt, assignment: null };
+      const current = await tx.basicSkillsTestAttempt.findUnique({ where: { id: attempt.id }, include: getAttemptInclude() });
+      return { duplicate: true, attempt: current, assignment: null };
     }
 
-    await tx.basicSkillsTestAnswer.deleteMany({
-      where: { attemptId: attempt.id },
-    });
+    // Read the saved answers and timer again now the attempt is claimed: an answer saved a moment
+    // ago still counts, and none can be saved after this point.
+    const claimedAttempt = await tx.basicSkillsTestAttempt.findUnique({ where: { id: attempt.id } });
+    const drafts = session.getDraftAnswers(claimedAttempt);
+    const result = calculateAttemptResult(selectedQuestions, drafts);
+    // A score below the pass mark is flagged for committee follow-up; it never rejects the applicant automatically.
+    const passed = result.score >= BASIC_SKILLS_TEST_PASS_MARK;
+    const usedSeconds = Math.min(
+      Math.round(session.getUsedSeconds(claimedAttempt)),
+      session.getTimeLimitSeconds(claimedAttempt)
+    );
+
+    await tx.basicSkillsTestAnswer.deleteMany({ where: { attemptId: attempt.id } });
 
     const updatedAttempt = await tx.basicSkillsTestAttempt.update({
       where: { id: attempt.id },
       data: {
-        status: "SUBMITTED",
         score: result.score,
         maxScore: result.maxScore,
         percentage: result.percentage,
         passed,
         passingPercentage: BASIC_SKILLS_TEST_PASSING_PERCENTAGE,
-        durationSeconds,
+        durationSeconds: usedSeconds,
+        usedSeconds,
+        timerRunningSince: null,
+        timedOut,
         submittedAt: new Date(),
         testVersion: BASIC_SKILLS_TEST_VERSION,
-        answers: {
-          create: result.answerRecords,
-        },
+        answers: { create: result.answerRecords },
       },
       include: getAttemptInclude(),
     });
 
-    const invitationId = invitation?.id || updatedAttempt.invitationId;
-    if (invitationId) {
+    const linkedInvitationId = invitationId || updatedAttempt.invitationId;
+    if (linkedInvitationId) {
       await tx.basicSkillsTestInvitation.update({
-        where: { id: invitationId },
-        data: {
-          status: "USED",
-          usedAt: new Date(),
-        },
+        where: { id: linkedInvitationId },
+        data: { status: "USED", usedAt: new Date() },
       });
     }
 
     if (nextStatus !== applicant.status) {
-      await tx.applicant.update({
-        where: { id: applicant.id },
-        data: { status: nextStatus },
-      });
-
+      const answered = Object.values(drafts).filter(Boolean).length;
+      await tx.applicant.update({ where: { id: applicant.id }, data: { status: nextStatus } });
       await tx.applicantStatusHistory.create({
         data: {
           applicantId: applicant.id,
           status: nextStatus,
-          note: `Basic IT skills test completed. Score: ${result.score}/${result.maxScore} (${result.percentage}%); pass mark ${BASIC_SKILLS_TEST_PASS_MARK}/${result.maxScore}.`,
+          note:
+            `Basic IT skills test ${timedOut ? "ended when the time ran out" : "completed"}. ` +
+            `Score: ${result.score}/${result.maxScore} (${result.percentage}%); pass mark ${BASIC_SKILLS_TEST_PASS_MARK}/${result.maxScore}. ` +
+            `${answered} of ${selectedQuestions.length} questions answered in ${Math.round(usedSeconds / 60)} minutes.`,
         },
       });
     }
@@ -492,175 +407,214 @@ async function createSubmittedAttempt({ applicant, invitation, submittedAnswers,
     return { attempt: updatedAttempt, assignment, duplicate: false };
   });
 
-  if (transactionResult.duplicate) {
-    return {
-      duplicate: true,
-      attempt: transactionResult.attempt,
-      nextStatus: applicant.status,
-    };
-  }
-
-  return {
-    duplicate: false,
-    attempt: transactionResult.attempt,
-    assignment: transactionResult.assignment,
-    nextStatus,
-  };
+  return transactionResult;
 }
 
-async function submitBasicSkillsTest(req, res) {
+// Shared by every applicant test call: checks the link, loads the attempt, and replies.
+async function withTestSession(req, res, failureMessage, action) {
   try {
-    const reference = normalizeReference(req.params.reference);
-    const submittedAnswers = req.body.answers;
-    const rawDuration = Number(req.body.durationSeconds);
-    // Reported by the browser, so only kept when it is a sensible number (up to one day).
-    const durationSeconds = Number.isFinite(rawDuration) && rawDuration > 0
-      ? Math.min(Math.round(rawDuration), 24 * 60 * 60)
-      : null;
-
-    if (!reference) {
-      return res.status(400).json({
-        success: false,
-        message: "Application reference is required.",
-      });
-    }
-
-    const applicant = await findApplicantForSkillsTest(reference);
-    const accessCheck = validateApplicantCanTakeTest(applicant);
-
-    if (!accessCheck.allowed) {
-      return res.status(accessCheck.statusCode).json({
-        success: false,
-        message: accessCheck.message,
-      });
-    }
-
-    const result = await createSubmittedAttempt({
-      applicant,
-      invitation: null,
-      submittedAnswers,
-      durationSeconds,
-    });
-
-    if (result.validationError) {
-      return res.status(400).json({
-        success: false,
-        message: "Please answer all Basic IT skills test questions before submitting.",
-        missingAnswers: result.missingAnswers,
-        unknownAnswers: result.unknownAnswers,
-      });
-    }
-
-    if (result.duplicate) {
-      return res.status(409).json({
-        success: false,
-        message:
-          "A Basic IT skills test has already been submitted for this application reference.",
-        attempt: summarizeAttempt(result.attempt),
-      });
-    }
-
-    return res.status(201).json({
-      success: true,
-      message:
-        "Basic IT skills test submitted successfully. Your application is now ready for committee review.",
-      applicant: {
-        ...buildApplicantSummary(applicant),
-        status: result.nextStatus,
-      },
-      committeeAssignment: result.assignment
-        ? {
-            id: result.assignment.id,
-            status: result.assignment.status,
-            committeeMember: result.assignment.committeeMember
-              ? {
-                  id: result.assignment.committeeMember.id,
-                  fullName: result.assignment.committeeMember.fullName,
-                  email: result.assignment.committeeMember.email,
-                }
-              : null,
-          }
-        : null,
-      attempt: summarizeAttempt(result.attempt),
-    });
-  } catch (error) {
-    console.error("Submit basic skills test error:", error);
-
-    return res.status(500).json({
-      success: false,
-      message: "Failed to submit the Basic IT skills test.",
-    });
-  }
-}
-
-async function submitInvitationBasicSkillsTest(req, res) {
-  try {
-    const token = req.params.token;
-    const submittedAnswers = req.body.answers;
-    const rawDuration = Number(req.body.durationSeconds);
-    // Reported by the browser, so only kept when it is a sensible number (up to one day).
-    const durationSeconds = Number.isFinite(rawDuration) && rawDuration > 0
-      ? Math.min(Math.round(rawDuration), 24 * 60 * 60)
-      : null;
-
-    const tokenCheck = await validateInvitationToken(token);
-
+    const tokenCheck = await validateInvitationToken(req.params.token);
     if (!tokenCheck.allowed) {
       return res.status(tokenCheck.statusCode).json({
         success: false,
         message: tokenCheck.message,
+        canRequestNewLink: Boolean(tokenCheck.canRequestNewLink),
         invitation: summarizeInvitation(tokenCheck.invitation),
       });
     }
 
-    const result = await createSubmittedAttempt({
-      applicant: tokenCheck.applicant,
-      invitation: tokenCheck.invitation,
-      submittedAnswers,
-      durationSeconds,
+    const { applicant } = tokenCheck;
+    const invitation = tokenCheck.invitation;
+    const prepared = await prepareQuestionBankAttempt({ applicant, invitation });
+    // Only the summary of the invitation is sent: never the raw record, which holds the token hash.
+    const reply = ({ invitation: invitationRecord, ...extra } = {}) => res.json({
+      success: true,
+      accessMode: "invitation-token",
+      applicant: buildApplicantSummary(applicant),
+      test: getTestMetadata(),
+      ...extra,
+      invitation: summarizeInvitation(invitationRecord || invitation),
+    });
+    const replySubmitted = (attempt, extra = {}) => reply({
+      alreadySubmitted: true,
+      attempt: summarizeAttempt(attempt),
+      session: null,
+      ...extra,
     });
 
-    if (result.validationError) {
-      return res.status(400).json({
-        success: false,
-        message: "Please answer all Basic IT skills test questions before submitting.",
-        missingAnswers: result.missingAnswers,
-        unknownAnswers: result.unknownAnswers,
-      });
+    if (prepared.alreadySubmitted) {
+      return replySubmitted(prepared.attempt, prepared.justTimedOut
+        ? { message: "Your time ran out, so your test was submitted with the answers you had given." }
+        : {});
     }
 
-    if (result.duplicate) {
+    return await action({ applicant, invitation, attempt: prepared.attempt, reply, replySubmitted });
+  } catch (error) {
+    console.error(`${failureMessage}:`, error);
+    return res.status(500).json({ success: false, message: `${failureMessage}. Please try again.` });
+  }
+}
+
+async function reloadAttempt(attemptId) {
+  return prisma.basicSkillsTestAttempt.findUnique({ where: { id: attemptId }, include: getAttemptInclude() });
+}
+
+// GET: the test, the timer and progress. Questions are only sent while the timer runs.
+async function getInvitationBasicSkillsTestQuestions(req, res) {
+  return withTestSession(req, res, "Failed to load the Basic IT skills test invitation", async ({ invitation, attempt, reply }) => {
+    let currentInvitation = invitation;
+    if (!invitation.openedAt && ["PENDING", "SENT", "EMAIL_FAILED"].includes(invitation.status)) {
+      currentInvitation = await prisma.basicSkillsTestInvitation.update({
+        where: { id: invitation.id },
+        data: { status: "OPENED", openedAt: new Date() },
+      });
+    }
+    return reply({ alreadySubmitted: false, attempt: null, invitation: currentInvitation, session: buildSession(attempt) });
+  });
+}
+
+// POST start: starts the timer the first time, or continues it after a break.
+async function startBasicSkillsTest(req, res) {
+  return withTestSession(req, res, "Failed to start the Basic IT skills test", async ({ attempt, reply }) => {
+    if (!attempt.timerRunningSince) {
+      const now = new Date();
+      await prisma.basicSkillsTestAttempt.updateMany({
+        where: { id: attempt.id, status: "IN_PROGRESS", timerRunningSince: null },
+        data: attempt.startedAt
+          ? { timerRunningSince: now }
+          : { startedAt: now, timerRunningSince: now, usedSeconds: 0, timeLimitSeconds: BASIC_SKILLS_TEST_TIME_LIMIT_SECONDS },
+      });
+    }
+    return reply({ alreadySubmitted: false, attempt: null, session: buildSession(await reloadAttempt(attempt.id)) });
+  });
+}
+
+// POST pause: only between parts. The time used so far is banked and the timer stops.
+async function pauseBasicSkillsTest(req, res) {
+  return withTestSession(req, res, "Failed to pause the Basic IT skills test", async ({ attempt, reply }) => {
+    const current = buildSession(attempt);
+    if (current.state !== "RUNNING") {
+      return reply({ alreadySubmitted: false, attempt: null, session: current });
+    }
+    if (!current.canPause) {
       return res.status(409).json({
         success: false,
-        message:
-          "A Basic IT skills test has already been submitted for this applicant.",
-        attempt: summarizeAttempt(result.attempt),
+        message: "You can take a break when you finish a part of the test. Please finish the questions in this part first.",
+        session: current,
       });
     }
 
-    return res.status(201).json({
-      success: true,
-      message:
-        "Basic IT skills test submitted successfully. Your application is now ready for committee review.",
-      applicant: {
-        ...buildApplicantSummary(tokenCheck.applicant),
-        status: result.nextStatus,
+    await prisma.basicSkillsTestAttempt.updateMany({
+      where: { id: attempt.id, status: "IN_PROGRESS", timerRunningSince: attempt.timerRunningSince },
+      data: {
+        usedSeconds: Math.min(Math.round(session.getUsedSeconds(attempt)), session.getTimeLimitSeconds(attempt)),
+        timerRunningSince: null,
+        pauseCount: { increment: 1 },
       },
-      invitation: summarizeInvitation({
-        ...tokenCheck.invitation,
-        status: "USED",
-        usedAt: new Date(),
-      }),
-      attempt: summarizeAttempt(result.attempt),
     });
-  } catch (error) {
-    console.error("Submit invitation basic skills test error:", error);
+    return reply({ alreadySubmitted: false, attempt: null, session: buildSession(await reloadAttempt(attempt.id)) });
+  });
+}
 
-    return res.status(500).json({
-      success: false,
-      message: "Failed to submit the Basic IT skills test.",
+// PUT answers: saves one answer. Only while the timer runs, and only for questions already shown.
+async function saveBasicSkillsTestAnswer(req, res) {
+  return withTestSession(req, res, "Failed to save your answer", async ({ applicant, invitation, attempt, reply, replySubmitted }) => {
+    const questionCode = String(req.body?.questionCode || "").trim();
+    const answer = String(req.body?.answer || "").trim().toUpperCase();
+
+    if (session.getTimerState(attempt) !== "RUNNING") {
+      return res.status(409).json({ success: false, message: "Press Continue to carry on with the test.", session: buildSession(attempt) });
+    }
+    if (session.isOutOfTime(attempt, new Date(), { withGrace: true })) {
+      const finished = await finalizeAttempt({ applicant, attempt, invitationId: invitation.id, timedOut: true });
+      return replySubmitted(finished.attempt, { message: "Your time ran out, so your test was submitted with the answers you had given." });
+    }
+
+    let current = attempt;
+    let saved = false;
+    for (let tries = 0; tries < 3 && !saved; tries += 1) {
+      const categories = session.getCategoryProgress(current.selectedQuestions, session.getDraftAnswers(current));
+      const question = current.selectedQuestions.find((item) => item.questionCode === questionCode);
+      const validOption = question && Array.isArray(question.options) && question.options.some((option) => option.value === answer);
+      if (!question || !session.getUnlockedQuestionCodes(categories).has(questionCode) || !validOption) {
+        return res.status(400).json({ success: false, message: "That answer could not be saved. Please choose one of the options.", session: buildSession(current) });
+      }
+
+      // Saved only if nobody else changed the attempt since it was read; otherwise read it again.
+      const result = await prisma.basicSkillsTestAttempt.updateMany({
+        where: { id: current.id, status: "IN_PROGRESS", updatedAt: current.updatedAt },
+        data: { draftAnswers: { ...session.getDraftAnswers(current), [questionCode]: answer } },
+      });
+      saved = result.count === 1;
+      current = await reloadAttempt(current.id);
+      if (!saved && current.status === "SUBMITTED") return replySubmitted(current);
+    }
+
+    if (!saved) {
+      return res.status(503).json({ success: false, message: "Your answer could not be saved just now. It will be sent again when you continue." });
+    }
+
+    return reply({ alreadySubmitted: false, attempt: null, session: buildSession(current) });
+  });
+}
+
+// POST submit: when every question is answered, or at any time once the time has run out.
+async function submitInvitationBasicSkillsTest(req, res) {
+  return withTestSession(req, res, "Failed to submit the Basic IT skills test", async ({ applicant, invitation, attempt, replySubmitted }) => {
+    const current = buildSession(attempt);
+    const timedOut = session.isOutOfTime(attempt);
+
+    if (!timedOut && current.state !== "RUNNING") {
+      return res.status(409).json({ success: false, message: "Press Continue to carry on with the test before submitting.", session: current });
+    }
+    if (!timedOut && !current.allAnswered) {
+      const unanswered = BASIC_SKILLS_TEST_LENGTH - current.answeredCount;
+      return res.status(400).json({
+        success: false,
+        message: `Please answer all questions before submitting. ${unanswered} ${unanswered === 1 ? "question is" : "questions are"} still unanswered.`,
+        session: current,
+      });
+    }
+
+    const finished = await finalizeAttempt({ applicant, attempt, invitationId: invitation.id, timedOut });
+    return replySubmitted(finished.attempt, {
+      message: timedOut
+        ? "Your time ran out, so your test was submitted with the answers you had given."
+        : "Basic IT skills test submitted successfully. Your application is now ready for committee review.",
     });
+  });
+}
+
+/*
+ * Tests whose time ran out while the applicant was away are scored with the answers saved, so the
+ * result reaches the committee even if the applicant never opens the link again.
+ */
+async function finalizeExpiredAttempts() {
+  const running = await prisma.basicSkillsTestAttempt.findMany({
+    where: { status: "IN_PROGRESS", timerRunningSince: { not: null } },
+    include: { ...getAttemptInclude(), applicant: true },
+    take: 500,
+  });
+
+  let finalized = 0;
+  for (const attempt of running) {
+    if (!session.isOutOfTime(attempt, new Date(), { withGrace: true })) continue;
+    if (!validateApplicantCanTakeTest(attempt.applicant).allowed) continue;
+    try {
+      const result = await finalizeAttempt({ applicant: attempt.applicant, attempt, invitationId: attempt.invitationId, timedOut: true });
+      if (!result.duplicate) finalized += 1;
+    } catch (error) {
+      console.warn("[skills-test] Could not submit a timed-out test:", { attemptId: attempt.id, error: error.message });
+    }
   }
+  if (finalized) console.info(`[skills-test] Submitted ${finalized} test(s) whose time ran out.`);
+  return finalized;
+}
+
+function scheduleExpiredTestFinalization() {
+  const run = () => finalizeExpiredAttempts().catch((error) => console.warn("[skills-test] Timed-out test check failed:", error.message));
+  run();
+  setInterval(run, 60 * 1000).unref();
 }
 
 // Staff-only operational view: SMTP acceptance != arrival in the inbox.
@@ -815,12 +769,15 @@ async function sendBasicSkillsTestInvitationForApplicant(req, res) {
 
 const NEW_LINK_COOLDOWN_MS = 10 * 60 * 1000;
 const NEW_LINK_RESPONSE =
-  "If this application is waiting for the Basic IT skills test, we have sent a new link to the email address on the application. It can take a few minutes to arrive. Please also check your spam or junk folder.";
+  `If this application is waiting for the Basic IT skills test and no new link has been asked for before, we have sent one to the email address on the application. ` +
+  `It works for ${BASIC_SKILLS_TEST_REQUESTED_LINK_EXPIRY_HOURS} hours, and a new link can only be asked for once. It can take a few minutes to arrive. Please also check your spam or junk folder. ` +
+  "If you have already asked for a new link, please contact the programme team in your country.";
 
 /*
- * Applicants who cannot find their test email ask for a new link with their application reference.
- * The link only ever goes to the email address already on the application, and the reply is the same
- * whether or not the reference exists, so this cannot be used to look up applications or redirect links.
+ * Applicants who cannot find their test email, or whose link expired, ask for a new link with their
+ * application reference. Each applicant may do this once; the new link works for 24 hours. The link
+ * only ever goes to the email address already on the application, and the reply is the same whether or
+ * not the reference exists or a link was sent, so this cannot be used to look up applications.
  */
 async function requestNewBasicSkillsTestInvitation(req, res) {
   const reference = normalizeReference(req.body?.reference);
@@ -831,15 +788,17 @@ async function requestNewBasicSkillsTestInvitation(req, res) {
   try {
     const applicant = await findApplicantForSkillsTest(reference);
     const latest = applicant?.skillsTestInvitations?.[0];
+    const alreadyRequested = (applicant?.skillsTestInvitations || []).some((invitation) => invitation.requestedByApplicant);
     const canSend =
       applicant?.email &&
       validateApplicantCanTakeTest(applicant).allowed &&
       !findSubmittedAttempt(applicant) &&
+      !alreadyRequested &&
       // One new link per application every few minutes, so repeated requests can't flood the inbox.
       !(latest && Date.now() - new Date(latest.createdAt).getTime() < NEW_LINK_COOLDOWN_MS);
 
     if (canSend) {
-      const result = await createAndSendBasicSkillsTestInvitation(applicant);
+      const result = await createAndSendBasicSkillsTestInvitation(applicant, { requestedByApplicant: true });
       if (!result.emailResult?.sent) {
         console.warn("[skills-test] applicant-requested link was created but not emailed", { applicantId: applicant.id });
       }
@@ -853,11 +812,14 @@ async function requestNewBasicSkillsTestInvitation(req, res) {
 }
 
 module.exports = {
-  requestNewBasicSkillsTestInvitation,
-  getBasicSkillsTestQuestions,
+  finalizeExpiredAttempts,
   getInvitationBasicSkillsTestQuestions,
-  sendBasicSkillsTestInvitationForApplicant,
   listBasicSkillsTestInvitationDelivery,
-  submitBasicSkillsTest,
+  pauseBasicSkillsTest,
+  requestNewBasicSkillsTestInvitation,
+  saveBasicSkillsTestAnswer,
+  scheduleExpiredTestFinalization,
+  sendBasicSkillsTestInvitationForApplicant,
+  startBasicSkillsTest,
   submitInvitationBasicSkillsTest,
 };

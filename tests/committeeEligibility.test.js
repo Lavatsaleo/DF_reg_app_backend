@@ -47,7 +47,7 @@ test('an applicant failing several rules gets every reason, one point each', () 
     eligibilityDetails: result.criterionResults,
   });
   assert.equal(reasons.length, 4);
-  assert.match(reasons[0], /^Age: 41 at application\. Physical Academy accepts applicants aged 18–33\.$/);
+  assert.match(reasons[0], /^Age: 41 at application\. Physical Academy accepts applicants aged 18–33 years at the time of application\.$/);
   assert.ok(reasons.some((reason) => /^Disability: answered "No"/.test(reason)));
   assert.ok(reasons.some((reason) => /^Education: highest completed level is "Senior Secondary"\. Physical Academy in Kenya requires Bachelor's degree or Postgraduate\.$/.test(reason)));
   assert.ok(reasons.some((reason) => /^Availability:/.test(reason)));

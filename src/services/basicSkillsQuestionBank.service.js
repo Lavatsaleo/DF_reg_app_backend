@@ -72,6 +72,8 @@ function toPublicQuestion(attemptQuestion) {
 }
 
 // Each domain must supply its full quota: topping up from other domains would distort topic coverage.
+// Questions come grouped by category, in blueprint order, so the applicant can pause between categories;
+// the questions within each category, and their options, are in random order.
 function pickQuestionsForBlueprint(pool) {
   const selected = [];
 
@@ -95,7 +97,7 @@ function pickQuestionsForBlueprint(pool) {
     );
   }
 
-  return secureShuffle(selected);
+  return selected;
 }
 
 // An unfinished attempt drawn before the bank or blueprint changed is redrawn from the current active bank.
@@ -213,7 +215,8 @@ async function getOrCreateInProgressAttempt({ applicantId, invitationId = null }
 
     const activePool = await getActiveQuestionPool(tx);
 
-    if (!hasCurrentQuestionSet(attempt.selectedQuestions, activePool)) {
+    // Once the applicant has started the timer their questions never change, even if the bank does.
+    if (!attempt.startedAt && !hasCurrentQuestionSet(attempt.selectedQuestions, activePool)) {
       if (attempt.selectedQuestions.length) {
         await tx.basicSkillsTestAttemptQuestion.deleteMany({
           where: { attemptId: attempt.id },

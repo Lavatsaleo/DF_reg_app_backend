@@ -1,12 +1,27 @@
 const prisma = require("../config/prisma");
 const { sendEmail } = require("./email.service");
 const { generateSecureToken, hashToken } = require("../utils/tokenUtils");
+const {
+  BASIC_SKILLS_TEST_BLUEPRINT,
+  BASIC_SKILLS_TEST_INVITE_EXPIRY_DAYS,
+  BASIC_SKILLS_TEST_LENGTH,
+  BASIC_SKILLS_TEST_REQUESTED_LINK_EXPIRY_HOURS,
+  BASIC_SKILLS_TEST_TIME_LIMIT_SECONDS,
+} = require("../data/basicSkillsTestQuestions");
 
-function getInviteExpiryDate() {
-  const expiryDays = Number(process.env.BASIC_SKILLS_TEST_INVITE_EXPIRY_DAYS || 14);
-  const expiresAt = new Date();
-  expiresAt.setDate(expiresAt.getDate() + expiryDays);
-  return expiresAt;
+// Programme policy: a link works for 3 days, or 24 hours for the one new link an applicant may ask
+// for. The email states this, so it is not read from .env.
+function getInviteExpiryDate({ requestedByApplicant = false } = {}) {
+  const hours = requestedByApplicant
+    ? BASIC_SKILLS_TEST_REQUESTED_LINK_EXPIRY_HOURS
+    : BASIC_SKILLS_TEST_INVITE_EXPIRY_DAYS * 24;
+  return new Date(Date.now() + hours * 60 * 60 * 1000);
+}
+
+function describeValidity(requestedByApplicant) {
+  return requestedByApplicant
+    ? `${BASIC_SKILLS_TEST_REQUESTED_LINK_EXPIRY_HOURS} hours`
+    : `${BASIC_SKILLS_TEST_INVITE_EXPIRY_DAYS} days`;
 }
 
 function buildFrontendTestUrl(rawToken) {
@@ -24,15 +39,29 @@ function escapeHtml(value) {
     .replace(/'/g, "&#39;");
 }
 
-function buildInviteEmail({ applicant, invitationUrl, expiresAt }) {
+function buildInviteEmail({ applicant, invitationUrl, expiresAt, requestedByApplicant = false }) {
   const fullName = `${applicant.firstName || ""} ${applicant.lastName || ""}`.trim() || "Applicant";
-  const expiryText = expiresAt.toLocaleDateString("en-GB", {
-    year: "numeric",
-    month: "long",
-    day: "2-digit",
-  });
+  // With a 24-hour link the time matters too. Times are in UTC, so the email says so.
+  const expiryText = requestedByApplicant
+    ? `${expiresAt.toLocaleString("en-GB", { day: "2-digit", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "UTC" })} (UTC)`
+    : expiresAt.toLocaleDateString("en-GB", { year: "numeric", month: "long", day: "2-digit" });
 
-  const subject = "Invitation to complete your Basic IT Skills Test";
+  const validity = describeValidity(requestedByApplicant);
+  const minutes = Math.round(BASIC_SKILLS_TEST_TIME_LIMIT_SECONDS / 60);
+  const parts = BASIC_SKILLS_TEST_BLUEPRINT.length;
+  const expirySentence = `This link expires in ${validity}, on ${expiryText}. Please start and finish the test before then.`;
+  const replacementNote = requestedByApplicant
+    ? "This is the new link you asked for. It replaces your earlier link, and you cannot ask for another one, so please complete the test before it expires."
+    : `If this link expires before you finish, you can ask for one new link from the application status page. That link works for ${BASIC_SKILLS_TEST_REQUESTED_LINK_EXPIRY_HOURS} hours, and you can only ask once.`;
+  const aboutTest = [
+    `The test has ${BASIC_SKILLS_TEST_LENGTH} questions in ${parts} parts, and you have ${minutes} minutes in total.`,
+    "The timer starts when you press Start. After each part you can take a break: the timer stops until you continue.",
+    "If the time runs out, the test ends and the answers you have given are submitted.",
+  ];
+
+  const subject = requestedByApplicant
+    ? `Your new Basic IT Skills Test link: it expires in ${validity}`
+    : `Basic IT Skills Test: your link expires in ${validity}`;
   const text = [
     `Dear ${fullName},`,
     "",
@@ -43,7 +72,11 @@ function buildInviteEmail({ applicant, invitationUrl, expiresAt }) {
     `Participant code: ${applicant.participantCode || "Pending"}`,
     "",
     `Open your test using this link: ${invitationUrl}`,
-    `This link expires on ${expiryText}. It can only be used for this application and the test can only be submitted once.`,
+    expirySentence,
+    "The link can only be used for this application and the test can only be submitted once.",
+    replacementNote,
+    "",
+    ...aboutTest,
     "",
     "After you submit the test, the review committee will review your registration details, uploaded documents, and test result together.",
     "",
@@ -58,7 +91,9 @@ function buildInviteEmail({ applicant, invitationUrl, expiresAt }) {
     <p><strong>Application reference:</strong> ${escapeHtml(applicant.applicationReference)}<br />
     <strong>Participant code:</strong> ${escapeHtml(applicant.participantCode || "Pending")}</p>
     <p><a href="${escapeHtml(invitationUrl)}">Open your Basic IT Skills Test</a></p>
-    <p>This link expires on <strong>${expiryText}</strong>. It can only be used for this application and the test can only be submitted once.</p>
+    <p><strong>This link expires in ${validity}, on ${expiryText}.</strong> Please start and finish the test before then. The link can only be used for this application and the test can only be submitted once.</p>
+    <p>${escapeHtml(replacementNote)}</p>
+    <p>${aboutTest.map(escapeHtml).join(" ")}</p>
     <p>After you submit the test, the review committee will review your registration details, uploaded documents, and test result together.</p>
     <p>Regards,<br />Digital Futures Registration Team</p>
   `;
@@ -66,10 +101,10 @@ function buildInviteEmail({ applicant, invitationUrl, expiresAt }) {
   return { subject, text, html };
 }
 
-async function createBasicSkillsTestInvitation(tx, applicant) {
+async function createBasicSkillsTestInvitation(tx, applicant, { requestedByApplicant = false } = {}) {
   const rawToken = generateSecureToken();
   const tokenHash = hashToken(rawToken);
-  const expiresAt = getInviteExpiryDate();
+  const expiresAt = getInviteExpiryDate({ requestedByApplicant });
   const invitationUrl = buildFrontendTestUrl(rawToken);
 
   // Only the newest link should work, e.g. after staff correct a mistyped email address.
@@ -89,6 +124,7 @@ async function createBasicSkillsTestInvitation(tx, applicant) {
       invitationUrl,
       expiresAt,
       status: "PENDING",
+      requestedByApplicant,
     },
   });
 
@@ -106,6 +142,7 @@ async function sendBasicSkillsTestInvitation(applicant, invitation) {
     applicant,
     invitationUrl: invitation.invitationUrl,
     expiresAt: invitation.expiresAt,
+    requestedByApplicant: Boolean(invitation.requestedByApplicant),
   });
 
   try {
@@ -147,9 +184,9 @@ async function sendBasicSkillsTestInvitation(applicant, invitation) {
   }
 }
 
-async function createAndSendBasicSkillsTestInvitation(applicant) {
+async function createAndSendBasicSkillsTestInvitation(applicant, options = {}) {
   const invitationData = await prisma.$transaction(async (tx) =>
-    createBasicSkillsTestInvitation(tx, applicant)
+    createBasicSkillsTestInvitation(tx, applicant, options)
   );
 
   const emailResult = await sendBasicSkillsTestInvitation(

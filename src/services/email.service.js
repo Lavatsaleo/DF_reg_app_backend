@@ -10,6 +10,74 @@ function isSmtpConfigured() {
   return Boolean(process.env.SMTP_HOST && (process.env.SMTP_FROM_EMAIL || process.env.SMTP_USER));
 }
 
+// Microsoft 365 OAuth2 (client credentials): the app signs in as itself with a client ID and
+// secret, gets a short-lived token and presents it to SMTP as XOAUTH2. No user password, no MFA.
+function isOAuth2Configured() {
+  return String(process.env.SMTP_AUTH_TYPE || "").toLowerCase() === "oauth2";
+}
+
+let cachedToken = null; // { accessToken, expiresAt }
+
+async function getOAuth2AccessToken() {
+  if (cachedToken && cachedToken.expiresAt - Date.now() > 5 * 60 * 1000) {
+    return cachedToken.accessToken;
+  }
+
+  const tenantId = process.env.SMTP_OAUTH_TENANT_ID;
+  const clientId = process.env.SMTP_OAUTH_CLIENT_ID;
+  const clientSecret = process.env.SMTP_OAUTH_CLIENT_SECRET;
+  if (!tenantId || !clientId || !clientSecret) {
+    throw Object.assign(
+      new Error("SMTP OAuth2 needs SMTP_OAUTH_TENANT_ID, SMTP_OAUTH_CLIENT_ID and SMTP_OAUTH_CLIENT_SECRET."),
+      { code: "EOAUTHCONFIG" }
+    );
+  }
+
+  const response = await fetch(
+    `https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/oauth2/v2.0/token`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "client_credentials",
+        client_id: clientId,
+        client_secret: clientSecret,
+        scope: process.env.SMTP_OAUTH_SCOPE || "https://outlook.office365.com/.default",
+      }),
+      signal: AbortSignal.timeout(15000),
+    }
+  );
+  const body = await response.json().catch(() => ({}));
+
+  if (!response.ok || !body.access_token) {
+    // Log the error code only: never the secret or the token.
+    console.warn("[DIGITAL FUTURES EMAIL] OAuth2 token request failed", {
+      status: response.status,
+      error: body.error || null,
+    });
+    throw Object.assign(new Error("Could not get an OAuth2 token for SMTP."), {
+      code: response.status >= 500 ? "ECONNECTION" : "EOAUTH",
+    });
+  }
+
+  cachedToken = {
+    accessToken: body.access_token,
+    expiresAt: Date.now() + Number(body.expires_in || 3600) * 1000,
+  };
+  return cachedToken.accessToken;
+}
+
+async function buildAuth() {
+  const user = process.env.SMTP_USER;
+  if (isOAuth2Configured()) {
+    if (!user) {
+      throw Object.assign(new Error("SMTP OAuth2 needs SMTP_USER (the mailbox address)."), { code: "EOAUTHCONFIG" });
+    }
+    return { type: "OAuth2", user, accessToken: await getOAuth2AccessToken() };
+  }
+  return user ? { user, pass: process.env.SMTP_PASS } : undefined;
+}
+
 function isTransientSmtpFailure(error) {
   const responseCode = Number(error?.responseCode);
   if ([421, 450, 451, 452].includes(responseCode)) return true;
@@ -45,16 +113,16 @@ async function sendEmail({ to, subject, text, html }) {
   }
 
   const nodemailer = require("nodemailer");
+  const secure = String(process.env.SMTP_SECURE || "false").toLowerCase() === "true";
   const transporter = nodemailer.createTransport({
     host: process.env.SMTP_HOST,
     port: Number(process.env.SMTP_PORT || 587),
-    secure: String(process.env.SMTP_SECURE || "false").toLowerCase() === "true",
-    auth: process.env.SMTP_USER
-      ? {
-          user: process.env.SMTP_USER,
-          pass: process.env.SMTP_PASS,
-        }
-      : undefined,
+    secure,
+    // On port 587, refuse to send unless the server upgrades the connection to TLS (STARTTLS).
+    // Set SMTP_REQUIRE_TLS=false only for a local test server without TLS.
+    requireTLS: !secure && String(process.env.SMTP_REQUIRE_TLS || "true").toLowerCase() !== "false",
+    tls: { minVersion: "TLSv1.2" },
+    auth: await buildAuth(),
     connectionTimeout: 15000,
     greetingTimeout: 15000,
     socketTimeout: 30000,
@@ -102,6 +170,8 @@ async function sendEmail({ to, subject, text, html }) {
           messageId: result.messageId || null,
         };
       } catch (error) {
+        // A rejected token (535) should not be reused on the next email.
+        if (Number(error?.responseCode) === 535) cachedToken = null;
         const transient = isTransientSmtpFailure(error);
         console.warn("[DIGITAL FUTURES EMAIL] SMTP sending error", {
           code: error.code || null,

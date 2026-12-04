@@ -112,6 +112,14 @@ const rateLimits = {
   contactRequest: createRateLimiter({ name: "contact-request", windowMs: 60 * MINUTE, max: 10 }),
   // Private invitation links: generous enough for autosave, low enough to stop token guessing at scale.
   invitation: createRateLimiter({ name: "invitation", windowMs: 15 * MINUTE, max: 600 }),
+  // The timed skills test saves each answer as it is given. Counted per test link, so candidates
+  // sharing one internet connection (e.g. at a training centre) do not use up each other's limit.
+  skillsTest: createRateLimiter({
+    name: "skills-test",
+    windowMs: 15 * MINUTE,
+    max: 300,
+    key: (req) => String(req.params?.token || "").slice(0, 128),
+  }),
   upload: createRateLimiter({ name: "upload", windowMs: 60 * MINUTE, max: 40 }),
   // Read-only data API (R / RStudio): each page is up to 5,000 rows, so this allows large pulls.
   dataApi: createRateLimiter({

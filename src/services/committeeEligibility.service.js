@@ -88,7 +88,7 @@ function describeIneligibilityReasons(applicant) {
     if (code === "ACADEMY_AGE_OUTSIDE_RANGE") {
       const age = details.age?.ageAtApplication ?? applicant?.ageAtApplication;
       const range = details.age ? `${details.age.minEligibleAge}–${details.age.maxEligibleAge}` : "the pathway age range";
-      reasons.push(`Age: ${age ?? "unknown"} at application. ${pathway} accepts applicants aged ${range}.`);
+      reasons.push(`Age: ${age ?? "unknown"} at application. ${pathway} accepts applicants aged ${range}${details.age ? " years at the time of application" : ""}.`);
     } else if (code === "EDUCATION_BELOW_MINIMUM") {
       const level = details.education?.educationLevel || applicant?.educationLevel;
       const minimum = details.education?.minimumEducation;

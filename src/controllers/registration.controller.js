@@ -726,7 +726,7 @@ async function findIncompleteDraftByIdentifier(identifier) {
   return null;
 }
 
-const ELIGIBILITY_SCREENING_VERSION = "DIGITAL_FUTURES_COUNTRY_PAGES_20261102";
+const ELIGIBILITY_SCREENING_VERSION = "DIGITAL_FUTURES_COUNTRY_PAGES_20261204";
 const MIN_ELIGIBLE_AGE = 18;
 const MAX_ELIGIBLE_AGE = 45;
 const MIN_REASONABLE_AGE = Number(process.env.MIN_REASONABLE_APPLICANT_AGE || 10);
@@ -949,7 +949,7 @@ function calculateEligibility(responses = [], applicationDate = new Date(), path
   const reasonCodes = [];
   const criterionResults = {};
   const country = getAnswerValue(responses, "COUNTRY");
-  const rules = getEligibilityRules(normalizedPathway, country) || { minAge: 18, maxAge: 45, education: null };
+  const rules = getEligibilityRules(normalizedPathway, country, applicationDate) || { minAge: 18, maxAge: 45, education: null };
   const ageRange = { min: rules.minAge, max: rules.maxAge };
   const ageEvidence = getAgeEvidence(responses, applicationDate);
   const disabilityEvidence = getDisabilityEvidence(responses);
@@ -1075,7 +1075,7 @@ function calculateEligibility(responses = [], applicationDate = new Date(), path
 
   const isEligible = screeningStatus === "ELIGIBLE";
   const publicFeedback = buildPublicEligibilityFeedback(reasonCodes, {
-    ageRangeLabel: `${ageRange.min}–${ageRange.max}${rules.maxAgeAt ? ` at the end of training (${formatMonthYear(rules.maxAgeAt)})` : ""}`,
+    ageRangeLabel: `${ageRange.min}–${ageRange.max} years${rules.maxAgeAt ? ` at the end of training (${formatMonthYear(rules.maxAgeAt)})` : " at the time of application"}`,
     locationLabel: rules.locationLabel,
     minimumEducationLabel: getMinimumEducationLabel(minimumEducation || []),
   });

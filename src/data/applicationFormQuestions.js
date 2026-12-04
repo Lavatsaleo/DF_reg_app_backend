@@ -338,9 +338,9 @@ function identityQuestions({
         maxEligibleAge: ageMax,
         ageOutOfRangeAction: "review",
       },
-      helpText: ageMax === 45
-        ? "Age range for Digital Entrepreneurship: 18–45 years."
-        : "Age range for Physical and Virtual Academy: 18–33 years at application.",
+      helpText: ageMax === 40
+        ? "Age range for Digital Entrepreneurship: 18–40 years at the time of application."
+        : "Age range: Physical Academy 18–33 years, Virtual Academy 18–34 years, at the time of application.",
     },
     {
       questionNumber: idTypeNumber,
@@ -970,7 +970,7 @@ const entrepreneurshipBaseQuestions = [
     contactMethodNumber: 25,
     contactOtherNumber: 26,
     section: ENTREPRENEUR_PERSONAL_SECTION,
-    ageMax: 45,
+    ageMax: 40,
   }),
   ...priorEngagementQuestions({
     participatedNumber: 27,

@@ -3,6 +3,9 @@ const { requireAuth, requireRoles } = require("../middleware/auth.middleware");
 const { rateLimits } = require("../middleware/security.middleware");
 const {
   getInvitationBasicSkillsTestQuestions,
+  startBasicSkillsTest,
+  pauseBasicSkillsTest,
+  saveBasicSkillsTestAnswer,
   sendBasicSkillsTestInvitationForApplicant,
   listBasicSkillsTestInvitationDelivery,
   submitInvitationBasicSkillsTest,
@@ -12,8 +15,11 @@ const {
 const router = express.Router();
 
 // Production applicant flow: applicant opens the private email invitation link.
-router.get("/invite/:token/questions", rateLimits.invitation, getInvitationBasicSkillsTestQuestions);
-router.post("/invite/:token/submit", rateLimits.invitation, submitInvitationBasicSkillsTest);
+router.get("/invite/:token/questions", rateLimits.skillsTest, getInvitationBasicSkillsTestQuestions);
+router.post("/invite/:token/start", rateLimits.skillsTest, startBasicSkillsTest);
+router.post("/invite/:token/pause", rateLimits.skillsTest, pauseBasicSkillsTest);
+router.put("/invite/:token/answers", rateLimits.skillsTest, saveBasicSkillsTestAnswer);
+router.post("/invite/:token/submit", rateLimits.skillsTest, submitInvitationBasicSkillsTest);
 
 // Applicants who can't find their email ask for a new link; it goes only to the address on file.
 router.post("/invitations/request-new-link", rateLimits.contactRequest, requestNewBasicSkillsTestInvitation);
