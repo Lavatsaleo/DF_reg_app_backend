@@ -243,6 +243,15 @@ model Applicant {
   screenedAt             DateTime?
   eligibilityReasonCodes Json?
   eligibilityDetails     Json?
+  /*
+    Staff review of a "not eligible" result: CONTINUE reopens the application (and stops the
+    automatic re-check from closing it again); TERMINATE confirms it has ended.
+  */
+  eligibilityReviewDecision String?
+  eligibilityReviewNote     String?   @db.Text
+  eligibilityReviewedAt     DateTime?
+  eligibilityReviewedById   String?
+  eligibilityReviewedByName String?
   possibleDuplicateOfApplicantId String?
   duplicateCheckStatus   String?  @default("NO_MATCH")
 
@@ -304,6 +313,7 @@ model Applicant {
   @@index([isEligible])
   @@index([screeningStatus])
   @@index([screenedAt])
+  @@index([eligibilityReviewDecision])
   @@index([duplicateCheckStatus])
   @@index([possibleDuplicateOfApplicantId])
   @@index([dhis2TrackedEntityId])

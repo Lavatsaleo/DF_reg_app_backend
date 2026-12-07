@@ -19,6 +19,7 @@ const {
   getReviewTable,
   saveReviewRanks,
   listIneligibleApplicants,
+  reviewIneligibleApplication,
 } = require("../controllers/committee.controller");
 const { requireAuth, requireRoles } = require("../middleware/auth.middleware");
 const { rateLimits } = require("../middleware/security.middleware");
@@ -39,8 +40,9 @@ router.get("/assignments", listCommitteeAssignments);
 router.get("/review-table", getReviewTable);
 router.put("/review-table/ranks", saveReviewRanks);
 router.get("/ineligible", requireRoles("ADMIN", "COUNTRY_ADMIN", "COMMITTEE_CHAIRPERSON"), listIneligibleApplicants);
+router.post("/ineligible/:applicantId/review", requireRoles("ADMIN", "COUNTRY_ADMIN"), reviewIneligibleApplication);
 router.get("/assignments/:assignmentId/application", getBlindReviewApplication);
-router.get("/selected-report", requireRoles("ADMIN", "COMMITTEE_CHAIRPERSON"), listSelectedParticipantsReport);
+router.get("/selected-report", requireRoles("ADMIN", "COUNTRY_ADMIN", "COMMITTEE_CHAIRPERSON"), listSelectedParticipantsReport);
 router.get("/unassigned-ready", requireRoles("ADMIN", "COUNTRY_ADMIN", "COMMITTEE_CHAIRPERSON"), listUnassignedReadyApplicants);
 router.post("/auto-assign", requireRoles("ADMIN", "COUNTRY_ADMIN", "COMMITTEE_CHAIRPERSON"), autoAssignReadyApplicants);
 router.post("/applicants/:applicantId/assign", requireRoles("ADMIN", "COUNTRY_ADMIN", "COMMITTEE_CHAIRPERSON"), assignSingleApplicant);

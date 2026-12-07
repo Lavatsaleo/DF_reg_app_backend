@@ -135,6 +135,65 @@ docker compose pull && docker compose up -d     # migrations run as the API star
 ```
 
 To roll back, set `IMAGE_TAG` to the previous version or `sha-<commit>` and run `docker compose up -d`.
+(Pin the rollback this way: the next push to the branch deploys again over it.)
+
+### Automatic deployment (push to deploy)
+
+Once set up, every push is deployed without anyone signing in to the server:
+
+```
+push to master ─> GitHub Actions builds the image ─> Docker Hub (19631/df-backend:prod)
+                                                  └─> SSH to the Production server: "deploy api"
+                                                        └─> deploy.sh: docker compose pull api, up -d api,
+                                                            waits until healthy (migrations run here)
+```
+
+The same happens for `Test` (tag `test`, Test server) and for the frontend (`deploy web`). The backend
+and frontend repositories deploy independently; `deploy.sh` runs one deployment at a time. If the new
+container does not become healthy within 5 minutes, the GitHub run fails and shows its last log lines.
+
+**One-time setup on each server** (Test and Production separately):
+
+1. Copy `deploy.sh` into the folder that holds `docker-compose.yml` and `.env`, for example
+   `/opt/digital-futures/`, and run `chmod 755 /opt/digital-futures/deploy.sh`.
+   It needs Docker Compose v2 and `flock` (part of util-linux, already on Ubuntu and Debian).
+2. Use a dedicated account for deployments, for example `sudo adduser --disabled-password dfdeploy`
+   and `sudo usermod -aG docker dfdeploy`. Membership of the `docker` group is close to root access,
+   which is why step 3 locks the key to the deploy script.
+3. On your own computer, create a key used only for this: `ssh-keygen -t ed25519 -f df-deploy-prod -N "" -C "github-actions-deploy"`.
+   Add the **public** key (`df-deploy-prod.pub`) to `/home/dfdeploy/.ssh/authorized_keys` as one line, with this prefix:
+   ```
+   command="/opt/digital-futures/deploy.sh",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA... github-actions-deploy
+   ```
+   With `command=`, the key can only run the deploy script, whatever the caller asks for, and the script
+   accepts only `deploy api` or `deploy web`.
+4. Get the server's host key: `ssh-keyscan -p 22 <server address>`. Check the fingerprint against the
+   server (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`) before trusting it.
+5. Allow SSH to the server from GitHub's runners. They have changing addresses, so the port must accept
+   connections from the internet (key-only login, password login off). If ICT will not allow this, use a
+   **self-hosted GitHub runner** on the server instead: it only makes outbound connections. Ask for this
+   variant if needed.
+
+**One-time setup in GitHub**, in **both** repositories (backend and frontend):
+Settings > Environments > create `production` (and `test` for the Test server), then add:
+
+| Name | Kind | Value |
+| --- | --- | --- |
+| `DEPLOY_HOST` | secret | server address, e.g. `203.0.113.10` |
+| `DEPLOY_USER` | secret | `dfdeploy` |
+| `DEPLOY_SSH_KEY` | secret | the whole **private** key file `df-deploy-prod` |
+| `DEPLOY_KNOWN_HOSTS` | secret | the line(s) from `ssh-keyscan` in step 4 |
+| `DEPLOY_PORT` | variable | only if SSH is not on port 22 |
+
+Then delete the private key file from your computer. Use a different key for Test and Production.
+Optional: under the `production` environment, tick **Required reviewers** so someone must approve each
+production deployment in GitHub before it runs (free for public repositories; private repositories
+need a paid GitHub plan).
+
+Until `DEPLOY_HOST` is set for an environment, pushes still publish the image and the deploy step is
+skipped with a notice, so nothing breaks before the server is ready.
+
+To deploy by hand (for example after changing `.env`): `/opt/digital-futures/deploy.sh deploy api`.
 Migrations only add to the database, so a rollback of the code is safe; restoring data needs a backup.
 
 With several API replicas (`RUN_MIGRATIONS=false`), run migrations once before starting the new version:

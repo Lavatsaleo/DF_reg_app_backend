@@ -1,14 +1,20 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { sexName, disabilityTypes, sourceName, ageBand, regionName, getDashboardFilters, summarizeApplications, createShowcaseRows } = require('../src/services/applicationDashboard.service');
+const { sexName, disabilityTypes, sourceName, ageBand, regionName, getDashboardFilters, summarizeApplications } = require('../src/services/applicationDashboard.service');
 const admin = { role: 'ADMIN' };
-test('roles and country scopes are enforced for live and showcase modes', () => {
-  for (const role of ['COMMITTEE_MEMBER', 'COUNTRY_ADMIN', undefined]) assert.throws(() => getDashboardFilters({ role }), { status: 403 });
-  for (const mode of ['live', 'demo']) {
-    const user = { role: 'VIEWER', country: 'Kenya' };
-    assert.equal(getDashboardFilters(user, { mode }).country, 'Kenya');
-    assert.throws(() => getDashboardFilters(user, { mode, country: 'Ghana' }), { status: 403 });
-  }
+test('roles and country scopes are enforced', () => {
+  for (const role of ['COMMITTEE_MEMBER', 'COMMITTEE_CHAIRPERSON', undefined]) assert.throws(() => getDashboardFilters({ role }), { status: 403 });
+  // Country admins see only their own country and must have one.
+  const countryAdmin = { role: 'COUNTRY_ADMIN', country: 'Ghana' };
+  assert.equal(getDashboardFilters(countryAdmin).country, 'Ghana');
+  assert.deepEqual(getDashboardFilters(countryAdmin).countries, ['Ghana']);
+  assert.throws(() => getDashboardFilters(countryAdmin, { country: 'Kenya' }), { status: 403 });
+  assert.throws(() => getDashboardFilters({ role: 'COUNTRY_ADMIN' }), { status: 403 });
+  const mixed = [{ country: 'Ghana', createdAt: '2026-10-01T00:00:00Z' }, { country: 'Kenya', createdAt: '2026-10-01T00:00:00Z' }];
+  assert.equal(summarizeApplications(mixed, getDashboardFilters(countryAdmin)).totals.applications, 1);
+  const viewer = { role: 'VIEWER', country: 'Kenya' };
+  assert.equal(getDashboardFilters(viewer).country, 'Kenya');
+  assert.throws(() => getDashboardFilters(viewer, { country: 'Ghana' }), { status: 403 });
   assert.throws(() => getDashboardFilters({ role: 'VIEWER', country: 'Invalid' }), { status: 403 });
   assert.throws(() => getDashboardFilters(admin, { month: '2026-13' }), { status: 400 });
 });
@@ -31,11 +37,7 @@ test('UTC month filtering, missing geography and submitted-test metrics', () => 
   assert.equal(result.ages.reduce((n,r)=>n+r.count,0), 2);
   assert.ok(!JSON.stringify(result).includes('must-not-leak'));
 });
-test('showcase covers 110 administrative regions and six months without database writes', () => {
-  const result = summarizeApplications(createShowcaseRows(new Date('2026-10-05')), getDashboardFilters(admin, { mode:'demo' }));
-  assert.equal(result.regions.length, 110);
-  assert.equal(result.monthly.length, 6);
-  assert.equal(result.totals.applications, result.regions.reduce((n,r)=>n+r.count,0));
+test('region names are matched to the official list', () => {
   assert.equal(regionName({country:'Nigeria',state:'FCT'}), 'Abuja Federal Capital Territory');
 });
 test('gender filter and disaggregation keep every application counted once', () => {
@@ -80,7 +82,7 @@ test('disability types and awareness sources map both form wordings onto one lis
   assert.equal(result.sources.find(t => t.name === 'Radio').count, 2);
   assert.equal(result.sources.find(t => t.name === 'Not recorded').count, 1);
 });
-test('controller limits live query to scope, selects no identities and skips DB in demo', async () => {
+test('controller limits the query to scope and selects no identities', async () => {
   const prismaPath = require.resolve('../src/config/prisma');
   let queries = [];
   require.cache[prismaPath] = { id: prismaPath, filename: prismaPath, loaded: true, exports: { applicant: { findMany: async query => { queries.push(query); return []; } } } };
@@ -99,8 +101,9 @@ test('controller limits live query to scope, selects no identities and skips DB 
   const denied = response();
   await getApplicationDashboard({ user, query:{country:'Ghana'} }, denied);
   assert.equal(denied.code,403);
+  // Showcase data is gone: an old "mode=demo" link still reads live data.
   await getApplicationDashboard({ user, query:{mode:'demo'} }, response());
-  assert.equal(queries.length,1);
+  assert.equal(queries.length,2);
 });
 test('each region carries its own month, pathway, disability and outcome counts for the map profile', () => {
   const rows = [

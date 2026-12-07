@@ -39,7 +39,14 @@ function escapeHtml(value) {
     .replace(/'/g, "&#39;");
 }
 
-function buildInviteEmail({ applicant, invitationUrl, expiresAt, requestedByApplicant = false }) {
+// Sent instead of the usual opening when staff reviewed a "not eligible" result and continued the application.
+const AFTER_REVIEW_LINES = [
+  "Our team has looked at your application again. After this review, you are eligible to continue your application.",
+  "Please ignore the earlier email that said your application could not go forward.",
+  "The next step is the Basic IT Skills Test.",
+];
+
+function buildInviteEmail({ applicant, invitationUrl, expiresAt, requestedByApplicant = false, afterEligibilityReview = false }) {
   const fullName = `${applicant.firstName || ""} ${applicant.lastName || ""}`.trim() || "Applicant";
   // With a 24-hour link the time matters too. Times are in UTC, so the email says so.
   const expiryText = requestedByApplicant
@@ -59,14 +66,21 @@ function buildInviteEmail({ applicant, invitationUrl, expiresAt, requestedByAppl
     "If the time runs out, the test ends and the answers you have given are submitted.",
   ];
 
-  const subject = requestedByApplicant
-    ? `Your new Basic IT Skills Test link: it expires in ${validity}`
-    : `Basic IT Skills Test: your link expires in ${validity}`;
+  const subject = afterEligibilityReview
+    ? `Good news: you can continue your Digital Futures application (test link expires in ${validity})`
+    : requestedByApplicant
+      ? `Your new Basic IT Skills Test link: it expires in ${validity}`
+      : `Basic IT Skills Test: your link expires in ${validity}`;
+  const openingLines = afterEligibilityReview
+    ? AFTER_REVIEW_LINES
+    : [
+      "Thank you for applying to the Digital Futures registration portal.",
+      "You have passed the initial eligibility screening and are invited to complete the Basic IT Skills Test.",
+    ];
   const text = [
     `Dear ${fullName},`,
     "",
-    "Thank you for applying to the Digital Futures registration portal.",
-    "You have passed the initial eligibility screening and are invited to complete the Basic IT Skills Test.",
+    ...openingLines,
     "",
     `Application reference: ${applicant.applicationReference}`,
     `Participant code: ${applicant.participantCode || "Pending"}`,
@@ -86,8 +100,7 @@ function buildInviteEmail({ applicant, invitationUrl, expiresAt, requestedByAppl
 
   const html = `
     <p>Dear ${escapeHtml(fullName)},</p>
-    <p>Thank you for applying to the Digital Futures registration portal.</p>
-    <p>You have passed the initial eligibility screening and are invited to complete the <strong>Basic IT Skills Test</strong>.</p>
+    ${openingLines.map((line) => `<p>${escapeHtml(line)}</p>`).join("")}
     <p><strong>Application reference:</strong> ${escapeHtml(applicant.applicationReference)}<br />
     <strong>Participant code:</strong> ${escapeHtml(applicant.participantCode || "Pending")}</p>
     <p><a href="${escapeHtml(invitationUrl)}">Open your Basic IT Skills Test</a></p>
@@ -135,7 +148,7 @@ async function createBasicSkillsTestInvitation(tx, applicant, { requestedByAppli
   };
 }
 
-async function sendBasicSkillsTestInvitation(applicant, invitation) {
+async function sendBasicSkillsTestInvitation(applicant, invitation, { afterEligibilityReview = false } = {}) {
   if (!invitation) return null;
 
   const emailContent = buildInviteEmail({
@@ -143,6 +156,7 @@ async function sendBasicSkillsTestInvitation(applicant, invitation) {
     invitationUrl: invitation.invitationUrl,
     expiresAt: invitation.expiresAt,
     requestedByApplicant: Boolean(invitation.requestedByApplicant),
+    afterEligibilityReview,
   });
 
   try {

@@ -20,6 +20,7 @@ const {
   describeIneligibilityReasons,
   removeIneligibleFromCommittee,
 } = require("../services/committeeEligibility.service");
+const { reviewIneligibleApplicant } = require("../services/eligibilityReview.service");
 const { getAttemptPassMark } = require("../data/basicSkillsTestQuestions");
 const { hashPassword, getNewPasswordProblem } = require("../utils/passwordUtils");
 const { sendPasswordResetLink } = require("../services/passwordReset.service");
@@ -177,7 +178,8 @@ function canSeeFullApplicantDetails(user, context = "review") {
 
   // Chairpersons coordinate verification only after selection. Their full access is restricted
   // to the selected participants report for their own country, not the blind review workspace.
-  return context === "selected-report" && user?.role === "COMMITTEE_CHAIRPERSON";
+  // Country admins can open the same report, locked to their own country.
+  return context === "selected-report" && ["COMMITTEE_CHAIRPERSON", "COUNTRY_ADMIN"].includes(user?.role);
 }
 
 function getAnonymousApplicantReference(applicant) {
@@ -1297,10 +1299,11 @@ async function listIneligibleApplicants(req, res) {
 
     const applicantCountryFilter = getRequestedApplicantCountryFilter(req.user, req.query.country);
     const pathway = toSafeString(req.query.pathway).toUpperCase();
+    // Not eligible now, plus those staff reviewed and continued (kept so the decision stays visible).
     const applicants = await prisma.applicant.findMany({
       where: {
         ...applicantCountryFilter,
-        status: "INELIGIBLE",
+        OR: [{ status: "INELIGIBLE" }, { eligibilityReviewDecision: "CONTINUE" }],
         ...(RANKING_PATHWAYS.includes(pathway) ? { pathway } : {}),
       },
       orderBy: { updatedAt: "desc" },
@@ -1320,12 +1323,51 @@ async function listIneligibleApplicants(req, res) {
             : "Not eligible when they applied",
           decidedAt: removed?.at || applicant.screenedAt || applicant.createdAt,
           emailStatus: applicant.rejectionEmailStatus || null,
+          currentStatus: applicant.status,
+          review: applicant.eligibilityReviewDecision
+            ? {
+              decision: applicant.eligibilityReviewDecision,
+              note: applicant.eligibilityReviewNote,
+              reviewedAt: applicant.eligibilityReviewedAt,
+              reviewedByName: applicant.eligibilityReviewedByName,
+            }
+            : null,
         };
       }),
     });
   } catch (error) {
     console.error("List ineligible applicants error:", error);
     return res.status(500).json({ success: false, message: "Unable to load applicants who are not eligible." });
+  }
+}
+
+// Continue or terminate an application the system found not eligible (admins and country admins).
+async function reviewIneligibleApplication(req, res) {
+  try {
+    const result = await reviewIneligibleApplicant({
+      applicantId: req.params.applicantId,
+      decision: req.body?.decision,
+      note: req.body?.note,
+      user: req.user,
+    });
+    const message = result.decision === "CONTINUE"
+      ? result.emailSent
+        ? result.testLinkSent
+          ? "Application continued. The applicant was emailed that they are eligible, with their Basic IT Skills Test link."
+          : "Application continued. The applicant was emailed that they are eligible and their application goes to committee review."
+        : "Application continued, but the email could not be sent. Resend it from Test invitations or the participant profile."
+      : result.alreadyTold
+        ? "Application terminated. The applicant had already been emailed the reasons."
+        : result.emailSent
+          ? "Application terminated. The applicant was emailed the reasons."
+          : "Application terminated, but the reasons email could not be sent. Resend it from the participant profile.";
+    return res.json({ success: true, message, ...result });
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ success: false, message: error.message, code: error.code || null });
+    }
+    console.error("Eligibility review error:", error);
+    return res.status(500).json({ success: false, message: "Unable to save this decision. Please try again." });
   }
 }
 
@@ -1917,7 +1959,7 @@ async function listSelectedParticipantsReport(req, res) {
       if (!country) {
         return res.status(403).json({
           success: false,
-          message: "Your chairperson account is not assigned to a country, so the verification report cannot be opened.",
+          message: "Your account is not assigned to a country, so the verification report cannot be opened.",
         });
       }
 
@@ -1994,4 +2036,5 @@ module.exports = {
   getReviewTable,
   saveReviewRanks,
   listIneligibleApplicants,
+  reviewIneligibleApplication,
 };

@@ -5,7 +5,7 @@ const {
   getApplicationConsent,
   getConsentByVersion,
 } = require("../data/physicalAcademyConsent");
-const { COUNTRIES, normalizeCountry } = require("../utils/countryAccess");
+const { COUNTRIES, normalizeCountry, isSuperAdmin, getUserCountry, canAccessCountry } = require("../utils/countryAccess");
 
 const CONSENT_CODES = [
   "CONSENT_VERSION",
@@ -249,9 +249,21 @@ function summarizeConsentRecord(record) {
   };
 }
 
+// Country admins only ever see their own country, whatever country the request asks for.
+function getConsentCountryScope(user) {
+  if (isSuperAdmin(user)) return { allCountries: true, country: null };
+  const country = getUserCountry(user);
+  return { allCountries: false, country: COUNTRIES.includes(country) ? country : null };
+}
+
 async function getConsentRecords(req, res) {
   try {
+    const scope = getConsentCountryScope(req.user);
+    if (!scope.allCountries && !scope.country) {
+      return res.status(403).json({ success: false, message: "Your account is not assigned to a country. Ask a super admin to correct it." });
+    }
     const filters = readConsentFilters(req.query);
+    if (!scope.allCountries) filters.country = scope.country;
     const full = String(req.query.view || "").toLowerCase() === "full";
 
     const [applicants, supportRequests] = await Promise.all([
@@ -280,7 +292,8 @@ async function getConsentRecords(req, res) {
     return res.json({
       success: true,
       generatedAt: new Date().toISOString(),
-      countries: COUNTRIES,
+      countries: scope.allCountries ? COUNTRIES : [scope.country],
+      countryLocked: !scope.allCountries,
       filters: {
         country: filters.country,
         pathway: filters.pathway,
@@ -314,7 +327,8 @@ async function getConsentRecord(req, res) {
       select: CONSENT_APPLICANT_SELECT,
     });
 
-    if (!applicant) {
+    // A record from another country is reported as not found, so its existence is not revealed.
+    if (!applicant || !canAccessCountry(req.user, applicant.country)) {
       return res.status(404).json({ success: false, message: "Consent record not found." });
     }
 

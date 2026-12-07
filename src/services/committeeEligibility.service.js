@@ -25,6 +25,12 @@ const PATHWAY_TITLES = {
 const COMMITTEE_STAGE_STATUSES = ["SKILLS_TEST_COMPLETED_PENDING_REVIEW", "PENDING_REVIEW", "UNDER_REVIEW"];
 const OPEN_ASSIGNMENT_STATUSES = ["ASSIGNED", "IN_REVIEW"];
 
+// Staff reviewed a "not eligible" result and chose to continue the application: the automatic
+// re-check must not close it again.
+function hasContinueDecision(applicant) {
+  return applicant?.eligibilityReviewDecision === "CONTINUE";
+}
+
 // The registration controller requires the assignment service, which requires this file, so the
 // eligibility rules are loaded when first used rather than at start-up.
 function calculateEligibility(...args) {
@@ -150,8 +156,8 @@ async function markNotEligibleForCommittee(applicant, result, db = prisma) {
   });
   const removedAt = new Date();
   const run = async (tx) => {
-    const current = await tx.applicant.findUnique({ where: { id: applicant.id }, select: { status: true } });
-    if (!current || current.status === "INELIGIBLE") return false;
+    const current = await tx.applicant.findUnique({ where: { id: applicant.id }, select: { status: true, eligibilityReviewDecision: true } });
+    if (!current || current.status === "INELIGIBLE" || hasContinueDecision(current)) return false;
 
     const openAssignment = await tx.committeeAssignment.findFirst({
       where: { applicantId: applicant.id, status: { in: OPEN_ASSIGNMENT_STATUSES } },
@@ -218,6 +224,7 @@ async function markNotEligibleForCommittee(applicant, result, db = prisma) {
  * { eligible: false, reasons } after moving them out of review.
  */
 async function ensureEligibleForCommittee(applicant, db = prisma) {
+  if (hasContinueDecision(applicant)) return { eligible: true, result: null };
   const result = await rescreenApplicant(applicant, db);
   if (!result || result.screeningStatus !== "NOT_ELIGIBLE") return { eligible: true, result };
   const reasons = await markNotEligibleForCommittee(applicant, result, db);
@@ -264,7 +271,7 @@ async function runRemoval(normalizedCountry) {
   const removed = [];
   for (const applicant of applicants) {
     const saved = byApplicant.get(applicant.id);
-    if (!saved?.length) continue;
+    if (!saved?.length || hasContinueDecision(applicant)) continue;
     try {
       const result = calculateEligibility(responsesToAnswers(saved), new Date(applicant.createdAt || Date.now()), applicant.pathway);
       if (result.screeningStatus !== "NOT_ELIGIBLE") continue;
@@ -296,6 +303,7 @@ async function removeIneligibleFromCommittee({ country = null, force = false } =
 
 module.exports = {
   COMMITTEE_STAGE_STATUSES,
+  hasContinueDecision,
   responsesToAnswers,
   describeIneligibilityReasons,
   rescreenApplicant,

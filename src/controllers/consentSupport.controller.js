@@ -2,6 +2,7 @@ const crypto = require("crypto");
 const prisma = require("../config/prisma");
 const { sendEmail } = require("../services/email.service");
 const { APPLICATION_CONSENTS, COUNTRY_CONTACTS, getApplicationConsent } = require("../data/physicalAcademyConsent");
+const { isSuperAdmin, getUserCountry } = require("../utils/countryAccess");
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const clean = (value) => typeof value === "string" ? value.trim() : "";
@@ -51,7 +52,7 @@ async function createSupportRequest(req, res) {
           `Country: ${country}`, `Pathway: ${pathway}`,
           `Accommodation requested: ${accommodation || "None specified"}`,
           "This is a request for contact, not programme consent or a submitted application.",
-          "After contact, ask the Super Admin to mark this request as contacted in the Consents area.",
+          "After contact, mark this request as contacted in the Consents area of the staff workspace.",
         ].join("\n"),
       });
       notificationStatus = result.sent ? "SENT" : "FAILED";
@@ -71,9 +72,16 @@ async function createSupportRequest(req, res) {
 }
 
 async function markSupportRequestContacted(req, res) {
+  const where = { id: String(req.params.id || ""), status: "PENDING" };
+  if (!isSuperAdmin(req.user)) {
+    const country = getUserCountry(req.user);
+    if (!country) return res.status(403).json({ message: "Your account is not assigned to a country. Ask a super admin to correct it." });
+    // Country admins can only close requests from their own country.
+    where.country = country;
+  }
   try {
     const result = await prisma.consentSupportRequest.updateMany({
-      where: { id: req.params.id, status: "PENDING" },
+      where,
       data: { status: "CONTACTED", contactedAt: new Date(), contactedBy: req.user.id },
     });
     if (!result.count) return res.status(404).json({ message: "Pending request not found. Refresh the list." });

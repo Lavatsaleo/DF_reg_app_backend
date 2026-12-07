@@ -3,6 +3,7 @@
 #   push to the master branch   -> 19631/df-backend:prod   (Production)
 #   push a version tag (v1.2.3) -> 19631/df-backend:1.2.3  (optional, to mark a release)
 # Every image is also tagged with its commit (sha-<short sha>) so a deployment can be pinned exactly.
+# Pushes to Test and master are then deployed to their server automatically (the "deploy" job below).
 #
 # Repository setting needed (Settings > Secrets and variables > Actions > Secrets):
 #   DOCKERHUB_TOKEN     a Docker Hub personal access token with Read & Write access
@@ -52,3 +53,49 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  # After the image is on Docker Hub, tell the server to pull it and restart api.
+  # master -> "production" environment, Test -> "test" environment. Each GitHub environment holds
+  # its own server details (Settings > Environments > <name>):
+  #   secrets DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY, DEPLOY_KNOWN_HOSTS; variable DEPLOY_PORT (optional, default 22)
+  # If DEPLOY_HOST is not set for an environment, the image is still published and this step is skipped.
+  # The key can only run deploy.sh on the server (see DEPLOYMENT.md, "Automatic deployment").
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/Test'
+    runs-on: ubuntu-latest
+    environment: ${{ github.ref == 'refs/heads/master' && 'production' || 'test' }}
+    # One deployment per environment at a time; a newer push waits rather than cancelling one mid-way.
+    concurrency:
+      group: deploy-${{ github.ref_name }}-api
+      cancel-in-progress: false
+    timeout-minutes: 15
+    steps:
+      - name: Deploy to the server
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
+        run: |
+          if [ -z "$DEPLOY_HOST" ]; then
+            echo "::notice::No DEPLOY_HOST for this environment, so the image was published but not deployed."
+            exit 0
+          fi
+          if [ -z "$DEPLOY_USER" ] || [ -z "$DEPLOY_SSH_KEY" ] || [ -z "$DEPLOY_KNOWN_HOSTS" ]; then
+            echo "::error::Set DEPLOY_USER, DEPLOY_SSH_KEY and DEPLOY_KNOWN_HOSTS for this environment."
+            exit 1
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          # Only the server's own host key is trusted, so the connection cannot be redirected.
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/deploy_key -p "$DEPLOY_PORT" \
+            -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 \
+            "$DEPLOY_USER@$DEPLOY_HOST" "deploy api"
+
+      - name: Remove the key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key

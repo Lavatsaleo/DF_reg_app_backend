@@ -6,11 +6,11 @@ const { getCurrentConsent, getConsentRecords, getConsentRecord } = require("../c
 const { createSupportRequest, markSupportRequestContacted } = require("../controllers/consentSupport.controller");
 const router = express.Router();
 router.post("/support-requests", rateLimits.contactRequest, createSupportRequest);
-router.patch("/support-requests/:id/contacted", requireAuth, requireRoles("ADMIN"), markSupportRequestContacted);
+router.patch("/support-requests/:id/contacted", requireAuth, requireRoles("ADMIN", "COUNTRY_ADMIN"), markSupportRequestContacted);
 
 router.get("/current", getCurrentConsent);
-router.get("/", requireAuth, requireRoles("ADMIN"), getConsentRecords);
-router.get("/records/:applicantId", requireAuth, requireRoles("ADMIN"), getConsentRecord);
+router.get("/", requireAuth, requireRoles("ADMIN", "COUNTRY_ADMIN"), getConsentRecords);
+router.get("/records/:applicantId", requireAuth, requireRoles("ADMIN", "COUNTRY_ADMIN"), getConsentRecord);
 
 module.exports = router;
 

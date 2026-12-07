@@ -71,17 +71,17 @@ function sexName(value) {
 function getDashboardFilters(user, query = {}) {
   const country = String(query.country || '').trim();
   const month = String(query.month || '').trim();
-  const mode = String(query.mode || 'live');
   const sex = String(query.sex || '').trim();
-  if (!['ADMIN', 'VIEWER'].includes(user?.role)) throw Object.assign(Error('Dashboard access is not enabled for this account.'), { status: 403 });
+  if (!['ADMIN', 'COUNTRY_ADMIN', 'VIEWER'].includes(user?.role)) throw Object.assign(Error('Dashboard access is not enabled for this account.'), { status: 403 });
   if (country && !COUNTRIES.includes(country)) throw Object.assign(Error('Choose a supported country.'), { status: 400 });
   if (month && !/^(19|20|21)\d{2}-(0[1-9]|1[0-2])$/.test(month)) throw Object.assign(Error('Choose a valid month.'), { status: 400 });
   if (sex && !SEXES.includes(sex)) throw Object.assign(Error('Choose a valid gender.'), { status: 400 });
-  if (!['live', 'demo'].includes(mode)) throw Object.assign(Error('Invalid data mode.'), { status: 400 });
-  const assignedCountry = user.role === 'VIEWER' ? String(user.country || '').trim() : '';
+  // Country admins are always locked to their own country; viewers may be given one.
+  const assignedCountry = ['VIEWER', 'COUNTRY_ADMIN'].includes(user.role) ? String(user.country || '').trim() : '';
+  if (user.role === 'COUNTRY_ADMIN' && !assignedCountry) throw Object.assign(Error('Your account is not assigned to a country. Ask a super admin to correct it.'), { status: 403 });
   if (assignedCountry && !COUNTRIES.includes(assignedCountry)) throw Object.assign(Error('Your dashboard country scope needs to be corrected by an administrator.'), { status: 403 });
   if (assignedCountry && country && country !== assignedCountry) throw Object.assign(Error('You can only view your assigned country.'), { status: 403 });
-  return { country: assignedCountry || country, month, sex, mode, assignedCountry, countries: assignedCountry ? [assignedCountry] : COUNTRIES };
+  return { country: assignedCountry || country, month, sex, assignedCountry, countries: assignedCountry ? [assignedCountry] : COUNTRIES };
 }
 function monthKey(value) { return new Date(value).toISOString().slice(0, 7); }
 // Every breakdown carries a per-sex split so the dashboard can disaggregate any chart by gender.
@@ -143,7 +143,7 @@ function summarizeApplications(rows, filters) {
     }
   }
   return {
-    dataMode: filters.mode, generatedAt: new Date().toISOString(), filters,
+    generatedAt: new Date().toISOString(), filters,
     availableMonths: months,
     totals: { applications: selected.length, eligible, skillsTestCompleted: tested, averageTestScore: tested ? Math.round(scoreSum / tested) : null, shortlisted, countries: [...countries.values()].filter(c => c.count > 0).length },
     ages: pairs(ages), countries: pairs(countries), pathways: pairs(pathways), genders: pairs(genders), genderFunnel: pairs(funnel),
@@ -153,30 +153,4 @@ function summarizeApplications(rows, filters) {
     regions: [...regions.values()].map(({ region, ...entry }) => ({ ...entry, name: region })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)),
   };
 }
-// Synthetic showcase data only. Never inserted into the application database.
-function createShowcaseRows(now = new Date()) {
-  const rows = [];
-  COUNTRIES.forEach((country, ci) => {
-    Object.keys(LOCATION_HIERARCHY[country].children).forEach((region, ri) => {
-      for (let offset = 5; offset >= 0; offset--) {
-        const count = 3 + ((ri * 7 + ci * 11 + (5 - offset) * 13) % 27) + (ri < 4 ? 25 : 0);
-        for (let i = 0; i < count; i++) {
-          const seed = ri * 31 + ci * 17 + offset * 5 + i;
-          rows.push({ country, county: region, state: region, region,
-            createdAt: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - offset, 1 + i % 24)),
-            ageAtApplication: seed % 23 === 0 ? null : 18 + seed % 28,
-            pathway: PATHWAYS[seed % 3], isEligible: seed % 7 !== 0,
-            sex: seed % 29 === 0 ? null : (seed * 7 + ri) % 11 < 5 ? 'Female' : 'Male',
-            hasDisability: seed % 4 === 0,
-            disabilityType: ['Person who is blind', 'Physical disability (mobility impairments, short stature, cerebral palsy, spina bifida)', 'Low vision', 'Deaf', 'Albinism, Low vision', 'Psychosocial disability', 'Neurodiverse (incl. Autism, ADHD, dyslexia, epilepsy, learning disabilities)'][seed % 7],
-            heardAboutProject: ['Social Media', 'Radio', 'Friends / Relatives', 'Organisation of Persons with Disabilities (OPD)', 'TV', 'Employer / BDN', 'TVET / University', 'Flyer/Poster/Banner'][(seed * 3 + ci) % 8],
-            status: seed % 5 === 0 ? 'APPROVED_FOR_ENROLLMENT' : 'SUBMITTED',
-            skillsTestAttempts: seed % 3 !== 2 && seed % 4 !== 0 ? [{ percentage: 40 + seed % 61 }] : [],
-          });
-        }
-      }
-    });
-  });
-  return rows;
-}
-module.exports = { SEXES, sexName, disabilityTypes, sourceName, ageBand, regionName, getDashboardFilters, summarizeApplications, createShowcaseRows };
+module.exports = { SEXES, sexName, disabilityTypes, sourceName, ageBand, regionName, getDashboardFilters, summarizeApplications };

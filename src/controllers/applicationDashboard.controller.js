@@ -1,10 +1,10 @@
 const prisma = require('../config/prisma');
-const { getDashboardFilters, summarizeApplications, createShowcaseRows } = require('../services/applicationDashboard.service');
+const { getDashboardFilters, summarizeApplications } = require('../services/applicationDashboard.service');
 async function getApplicationDashboard(req, res) {
   res.set('Cache-Control', 'no-store');
   try {
     const filters = getDashboardFilters(req.user, req.query);
-    const rows = filters.mode === 'demo' ? createShowcaseRows() : await prisma.applicant.findMany({
+    const rows = await prisma.applicant.findMany({
       where: filters.country ? { country: filters.country } : {},
       select: {
         country: true, county: true, state: true, region: true,
