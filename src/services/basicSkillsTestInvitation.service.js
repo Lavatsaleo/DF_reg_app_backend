@@ -46,7 +46,10 @@ const AFTER_REVIEW_LINES = [
   "The next step is the Basic IT Skills Test.",
 ];
 
-function buildInviteEmail({ applicant, invitationUrl, expiresAt, requestedByApplicant = false, afterEligibilityReview = false }) {
+// Added to links sent late in bulk (for example after an email outage).
+const DELAYED_SEND_LINE = "We are sorry this email is late: a technical problem stopped us sending it earlier. Your new link below works for the full time shown.";
+
+function buildInviteEmail({ applicant, invitationUrl, expiresAt, requestedByApplicant = false, afterEligibilityReview = false, delayedSend = false }) {
   const fullName = `${applicant.firstName || ""} ${applicant.lastName || ""}`.trim() || "Applicant";
   // With a 24-hour link the time matters too. Times are in UTC, so the email says so.
   const expiryText = requestedByApplicant
@@ -71,12 +74,15 @@ function buildInviteEmail({ applicant, invitationUrl, expiresAt, requestedByAppl
     : requestedByApplicant
       ? `Your new Basic IT Skills Test link: it expires in ${validity}`
       : `Basic IT Skills Test: your link expires in ${validity}`;
-  const openingLines = afterEligibilityReview
-    ? AFTER_REVIEW_LINES
-    : [
-      "Thank you for applying to the Digital Futures registration portal.",
-      "You have passed the initial eligibility screening and are invited to complete the Basic IT Skills Test.",
-    ];
+  const openingLines = [
+    ...(afterEligibilityReview
+      ? AFTER_REVIEW_LINES
+      : [
+        "Thank you for applying to the Digital Futures registration portal.",
+        "You have passed the initial eligibility screening and are invited to complete the Basic IT Skills Test.",
+      ]),
+    ...(delayedSend ? [DELAYED_SEND_LINE] : []),
+  ];
   const text = [
     `Dear ${fullName},`,
     "",
@@ -148,7 +154,7 @@ async function createBasicSkillsTestInvitation(tx, applicant, { requestedByAppli
   };
 }
 
-async function sendBasicSkillsTestInvitation(applicant, invitation, { afterEligibilityReview = false } = {}) {
+async function sendBasicSkillsTestInvitation(applicant, invitation, { afterEligibilityReview = false, delayedSend = false } = {}) {
   if (!invitation) return null;
 
   const emailContent = buildInviteEmail({
@@ -157,6 +163,7 @@ async function sendBasicSkillsTestInvitation(applicant, invitation, { afterEligi
     expiresAt: invitation.expiresAt,
     requestedByApplicant: Boolean(invitation.requestedByApplicant),
     afterEligibilityReview,
+    delayedSend,
   });
 
   try {

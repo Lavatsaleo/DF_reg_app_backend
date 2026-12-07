@@ -1,4 +1,5 @@
 const prisma = require("../config/prisma");
+const { getBulkResendStatus, startBulkResend, stopBulkResend } = require("../services/bulkSkillsTestResend.service");
 const {
   BASIC_SKILLS_TEST_BLUEPRINT,
   BASIC_SKILLS_TEST_LENGTH,
@@ -280,7 +281,7 @@ async function validateInvitationToken(rawToken) {
   if (new Date(invitation.expiresAt).getTime() < Date.now() && !testUnderWay) {
     const expiredInvitation = await markInvitationExpired(invitation);
     const alreadyAskedForNewLink = invitation.requestedByApplicant ||
-      await prisma.basicSkillsTestInvitation.count({ where: { applicantId: invitation.applicantId, requestedByApplicant: true } }) > 0;
+      await prisma.basicSkillsTestInvitation.count({ where: { applicantId: invitation.applicantId, requestedByApplicant: true, sentAt: { not: null } } }) > 0;
     return {
       allowed: false,
       statusCode: 410,
@@ -788,7 +789,9 @@ async function requestNewBasicSkillsTestInvitation(req, res) {
   try {
     const applicant = await findApplicantForSkillsTest(reference);
     const latest = applicant?.skillsTestInvitations?.[0];
-    const alreadyRequested = (applicant?.skillsTestInvitations || []).some((invitation) => invitation.requestedByApplicant);
+    // Only a requested link that was actually emailed uses up the one request: if the email failed
+    // (for example while SMTP was down), the applicant may ask again.
+    const alreadyRequested = (applicant?.skillsTestInvitations || []).some((invitation) => invitation.requestedByApplicant && invitation.sentAt);
     const canSend =
       applicant?.email &&
       validateApplicantCanTakeTest(applicant).allowed &&
@@ -811,7 +814,46 @@ async function requestNewBasicSkillsTestInvitation(req, res) {
   }
 }
 
+// Bulk resend of test links to everyone waiting for one (admins: any or one country; country admins: their own).
+function getBulkScope(req) {
+  const countryFilter = getRequestedApplicantCountryFilter(req.user, req.query.country || req.body?.country);
+  return { countryFilter, country: countryFilter.country || null };
+}
+
+async function getBulkTestLinkStatus(req, res) {
+  try {
+    const { countryFilter } = getBulkScope(req);
+    return res.json({ success: true, ...(await getBulkResendStatus({ user: req.user, countryFilter })) });
+  } catch (error) {
+    console.error("Bulk test-link status error:", error);
+    return res.status(500).json({ success: false, message: "Unable to check who is waiting for a test link." });
+  }
+}
+
+async function startBulkTestLinkResend(req, res) {
+  try {
+    const { countryFilter, country } = getBulkScope(req);
+    const job = await startBulkResend({ user: req.user, countryFilter, country });
+    return res.status(202).json({ success: true, job });
+  } catch (error) {
+    if (error.statusCode) return res.status(error.statusCode).json({ success: false, message: error.message });
+    console.error("Bulk test-link start error:", error);
+    return res.status(500).json({ success: false, message: "Unable to start sending test links." });
+  }
+}
+
+function stopBulkTestLinkResend(req, res) {
+  try {
+    return res.json({ success: true, job: stopBulkResend({ user: req.user }) });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+  }
+}
+
 module.exports = {
+  getBulkTestLinkStatus,
+  startBulkTestLinkResend,
+  stopBulkTestLinkResend,
   finalizeExpiredAttempts,
   getInvitationBasicSkillsTestQuestions,
   listBasicSkillsTestInvitationDelivery,

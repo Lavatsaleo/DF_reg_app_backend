@@ -10,6 +10,9 @@ const {
   listBasicSkillsTestInvitationDelivery,
   submitInvitationBasicSkillsTest,
   requestNewBasicSkillsTestInvitation,
+  getBulkTestLinkStatus,
+  startBulkTestLinkResend,
+  stopBulkTestLinkResend,
 } = require("../controllers/basicSkillsTest.controller");
 
 const router = express.Router();
@@ -31,6 +34,11 @@ router.get(
   requireRoles("ADMIN", "COUNTRY_ADMIN"),
   listBasicSkillsTestInvitationDelivery
 );
+
+// Send links to everyone waiting for one (runs in the background; poll the status for progress).
+router.get("/invitations/bulk-resend", requireAuth, requireRoles("ADMIN", "COUNTRY_ADMIN"), getBulkTestLinkStatus);
+router.post("/invitations/bulk-resend", requireAuth, requireRoles("ADMIN", "COUNTRY_ADMIN"), startBulkTestLinkResend);
+router.post("/invitations/bulk-resend/stop", requireAuth, requireRoles("ADMIN", "COUNTRY_ADMIN"), stopBulkTestLinkResend);
 
 // Admin/local helper: resend or create a new invitation after eligibility screening.
 router.post(
