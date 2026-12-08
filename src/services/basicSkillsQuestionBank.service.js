@@ -71,6 +71,13 @@ function toPublicQuestion(attemptQuestion) {
   };
 }
 
+// The test cannot be built from the active question bank (empty, or too few questions in a category).
+function questionBankNotReady(message) {
+  const error = new Error(message);
+  error.code = "QUESTION_BANK_NOT_READY";
+  return error;
+}
+
 // Each domain must supply its full quota: topping up from other domains would distort topic coverage.
 // Questions come grouped by category, in blueprint order, so the applicant can pause between categories;
 // the questions within each category, and their options, are in random order.
@@ -83,7 +90,7 @@ function pickQuestionsForBlueprint(pool) {
     );
 
     if (eligibleQuestions.length < blueprintItem.count) {
-      throw new Error(
+      throw questionBankNotReady(
         `The active Basic IT skills question bank has only ${eligibleQuestions.length} "${blueprintItem.category}" questions. ${blueprintItem.count} are required.`
       );
     }
@@ -124,7 +131,7 @@ async function getActiveQuestionPool(tx = prisma) {
 
 async function createSelectedQuestionsForAttempt(tx, attemptId, activePool) {
   if (!activePool.length) {
-    throw new Error(
+    throw questionBankNotReady(
       "The Basic IT skills question bank is empty. Run npm run seed:basic-skills before issuing test invitations."
     );
   }
@@ -239,7 +246,8 @@ async function getOrCreateInProgressAttempt({ applicantId, invitationId = null }
       alreadySubmitted: false,
       attempt,
     };
-  });
+    // Drawing 30 questions takes several queries; Prisma's 5-second default is too short on a busy server.
+  }, { maxWait: 10000, timeout: 30000 });
 }
 
 function buildSelectedQuestionsLookup(selectedQuestions) {

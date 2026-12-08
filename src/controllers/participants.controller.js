@@ -24,8 +24,18 @@ const {
   redactNarrative,
 } = require("../utils/identityProtection");
 
-const { isApplicationEnded } = require("../utils/applicationIdentity");
+const { isApplicationEnded, isActiveIdentityConflict } = require("../utils/applicationIdentity");
+const { normalizeEmail } = require("../utils/normalizers");
+const { getEmailProblem } = require("../utils/emailCheck");
 const { getNotSelectedReason, resendApplicationOutcome } = require("../services/applicationOutcome.service");
+const {
+  NEEDS_CHECK_STATUSES,
+  needsCheckWhere,
+  notNeedsCheckWhere,
+  isAwaitingEligibilityCheck,
+  removeIneligibleFromCommittee,
+  describeReasonsForList,
+} = require("../services/committeeEligibility.service");
 
 const IDENTITY_HIDDEN_MESSAGE =
   "Name, contact details, identity numbers and documents stay hidden until the selection committee selects this person.";
@@ -35,7 +45,9 @@ const IDENTITY_HIDDEN_MESSAGE =
  * ------------------------------------------------------------------------- */
 
 const STAGES = [
-  { key: "review", label: "Awaiting review", statuses: ["SUBMITTED", "PENDING_REVIEW", "SKILLS_TEST_COMPLETED_PENDING_REVIEW", "ELIGIBLE_PENDING_DHIS2_SYNC", "SYNCED_TO_DHIS2_PENDING_REVIEW", "UNDER_REVIEW", "SYNC_FAILED"] },
+  // Applications held for a manual eligibility check are counted under "Eligibility check" instead.
+  { key: "review", label: "Awaiting review", statuses: ["SUBMITTED", "PENDING_REVIEW", "SKILLS_TEST_COMPLETED_PENDING_REVIEW", "ELIGIBLE_PENDING_DHIS2_SYNC", "SYNCED_TO_DHIS2_PENDING_REVIEW", "UNDER_REVIEW", "SYNC_FAILED"], extraWhere: () => notNeedsCheckWhere() },
+  { key: "eligibility-check", label: "Eligibility check", statuses: NEEDS_CHECK_STATUSES, extraWhere: () => needsCheckWhere() },
   { key: "skills-test", label: "Skills test", statuses: ["ELIGIBLE_PENDING_SKILLS_TEST"] },
   { key: "selected", label: "Selected", statuses: ["APPROVED_FOR_ENROLLMENT", "PARTICIPANT_REGISTRATION_PENDING"] },
   { key: "verification", label: "Verification", statuses: ["PARTICIPANT_REGISTRATION_COMPLETED_PENDING_VERIFICATION"] },
@@ -44,7 +56,20 @@ const STAGES = [
   { key: "not-selected", label: "Not selected", statuses: ["REJECTED_BY_REVIEW_COMMITTEE"] },
 ];
 
-const STAGE_BY_STATUS = Object.fromEntries(STAGES.flatMap((stage) => stage.statuses.map((status) => [status, stage.key])));
+// The first stage listing a status wins; "Eligibility check" is decided per record (stageOf).
+const STAGE_BY_STATUS = STAGES.reduce((map, stage) => {
+  stage.statuses.forEach((status) => { if (!map[status]) map[status] = stage.key; });
+  return map;
+}, {});
+
+function stageOf(record) {
+  if (isAwaitingEligibilityCheck(record)) return "eligibility-check";
+  return STAGE_BY_STATUS[record.status] || "review";
+}
+
+function stageWhere(stage) {
+  return stage.extraWhere ? { AND: [{ status: { in: stage.statuses } }, stage.extraWhere()] } : { status: { in: stage.statuses } };
+}
 const PATHWAYS = ["PHYSICAL_ACADEMY", "VIRTUAL_ACADEMY", "DIGITAL_ENTREPRENEURSHIP"];
 const SORTS = {
   newest: [{ createdAt: "desc" }, { id: "asc" }],
@@ -134,13 +159,16 @@ async function listParticipants(req, res) {
     const orderBy = SORTS[sortKey] || SORTS.newest;
     const baseWhere = buildDirectoryWhere(req.user, req.query);
 
+    // Anyone not eligible under the current rules is moved to "Not eligible" before counting.
+    await removeIneligibleFromCommittee({ country: getRequestedCountry(req.user, req.query.country) });
+
     const stage = STAGES.find((item) => item.key === req.query.stage);
-    const where = stage ? { AND: [...baseWhere.AND, { status: { in: stage.statuses } }] } : baseWhere;
+    const where = stage ? { AND: [...baseWhere.AND, stageWhere(stage)] } : baseWhere;
 
     // Courses chosen in this country, for the course filter (without the course filter itself applied).
     const courseScope = buildDirectoryWhere(req.user, { ...req.query, course: "" });
 
-    const [total, statusCounts, records, courseCounts] = await Promise.all([
+    const [total, statusCounts, records, courseCounts, needsCheckCount] = await Promise.all([
       prisma.applicant.count({ where }),
       prisma.applicant.groupBy({ by: ["status"], where: baseWhere, _count: { _all: true } }),
       prisma.applicant.findMany({
@@ -154,6 +182,7 @@ async function listParticipants(req, res) {
           country: true, county: true, state: true, region: true, district: true,
           sex: true, ageAtApplication: true, approximateAge: true, hasDisability: true,
           pathway: true, preferredCourse: true, status: true, createdAt: true, updatedAt: true,
+          screeningStatus: true, eligibilityReviewDecision: true,
           skillsTestAttempts: { orderBy: { attemptNumber: "desc" }, take: 1, select: { percentage: true, passed: true, status: true } },
           committeeReviews: { orderBy: { reviewedAt: "desc" }, take: 1, select: { decision: true } },
         },
@@ -163,6 +192,7 @@ async function listParticipants(req, res) {
         where: { AND: [...courseScope.AND, { preferredCourse: { not: null } }] },
         _count: { _all: true },
       }),
+      prisma.applicant.count({ where: { AND: [...baseWhere.AND, needsCheckWhere()] } }),
     ]);
 
     const stageCounts = Object.fromEntries(STAGES.map((item) => [item.key, 0]));
@@ -172,6 +202,9 @@ async function listParticipants(req, res) {
       const key = STAGE_BY_STATUS[row.status];
       if (key) stageCounts[key] += row._count._all;
     }
+    // Held for a manual check: counted by status under "Awaiting review" above, moved here.
+    stageCounts["eligibility-check"] = needsCheckCount;
+    stageCounts.review = Math.max(0, stageCounts.review - needsCheckCount);
 
     return res.json({
       success: true,
@@ -203,7 +236,7 @@ async function listParticipants(req, res) {
         pathway: record.pathway,
         preferredCourse: record.preferredCourse,
         status: record.status,
-        stage: STAGE_BY_STATUS[record.status] || "review",
+        stage: stageOf(record),
         skillsTest: record.skillsTestAttempts[0] || null,
         committeeDecision: latestDecision(record),
         createdAt: record.createdAt,
@@ -344,6 +377,11 @@ async function getParticipantProfile(req, res) {
     });
 
     const identityVisible = canSeeIdentity(req.user, applicant);
+    // Every eligibility reason in words. Before selection a country admin does not see the exact location.
+    const eligibilityReasons = ((await describeReasonsForList([applicant])).get(applicant.id) || [])
+      .map((reason) => (!identityVisible && reason.startsWith("To check – location")
+        ? "To check – location: the location given is outside the programme area."
+        : reason));
     console.info(`[participants] profile viewed applicant=${applicant.id} by=${req.user.id} role=${req.user.role} identity=${identityVisible ? "shown" : "hidden"}`);
 
     // Before selection, a country admin gets the answers with identifying questions removed and
@@ -455,7 +493,7 @@ async function getParticipantProfile(req, res) {
         preferredCourse: applicant.preferredCourse,
         registrationMode: applicant.registrationMode,
         status: applicant.status,
-        stage: STAGE_BY_STATUS[applicant.status] || "review",
+        stage: stageOf(applicant),
         createdAt: applicant.createdAt,
         updatedAt: applicant.updatedAt,
         consentedAt: applicant.consentedAt,
@@ -480,6 +518,16 @@ async function getParticipantProfile(req, res) {
         screenedAt: applicant.screenedAt,
         reason: scrub(applicant.eligibilityReason),
         reasonCodes: Array.isArray(applicant.eligibilityReasonCodes) ? applicant.eligibilityReasonCodes : [],
+        reasons: eligibilityReasons.map((reason) => scrub(reason)),
+        needsCheck: isAwaitingEligibilityCheck(applicant),
+        staffReview: applicant.eligibilityReviewDecision
+          ? {
+              decision: applicant.eligibilityReviewDecision,
+              note: scrub(applicant.eligibilityReviewNote),
+              reviewedAt: applicant.eligibilityReviewedAt,
+              reviewedByName: applicant.eligibilityReviewedByName,
+            }
+          : null,
         duplicateCheckStatus: applicant.duplicateCheckStatus,
       },
       forms,
@@ -602,8 +650,83 @@ async function resendOutcomeEmail(req, res) {
   }
 }
 
+// "jane.doe@example.com" -> "ja***@example.com", for the status history.
+function maskEmail(email) {
+  const [name, domain] = String(email || "").split("@");
+  if (!domain) return "none";
+  return `${name.slice(0, 2)}***@${domain}`;
+}
+
+/*
+ * Corrects the email address on an application, for example when a test link bounced because the
+ * address was misspelled. Only the email changes. The application form answer and the "one live
+ * application per person" key are updated too; the old address is kept (masked) in the history.
+ * Body: { email }. Admins and country admins (their own country).
+ */
+async function updateParticipantEmail(req, res) {
+  try {
+    const applicant = await loadAccessibleApplicant(req, {});
+    const email = String(req.body?.email || "").trim();
+    const emailProblem = getEmailProblem(email);
+    if (emailProblem) {
+      return res.status(400).json({ success: false, message: emailProblem });
+    }
+    const normalizedEmail = normalizeEmail(email);
+    if (normalizedEmail === applicant.normalizedEmail && email === applicant.email) {
+      return res.status(400).json({ success: false, message: "That is already the email address on this application." });
+    }
+
+    const live = !isApplicationEnded(applicant.status);
+    if (live) {
+      const other = await prisma.applicant.findFirst({
+        where: { activeEmailKey: normalizedEmail, id: { not: applicant.id } },
+        select: { id: true },
+      });
+      if (other) {
+        return res.status(409).json({ success: false, message: "Another open application already uses this email address. Check the address with the applicant." });
+      }
+    }
+
+    const staffName = String(req.user?.fullName || req.user?.email || "Staff").slice(0, 120);
+    await prisma.$transaction(async (tx) => {
+      await tx.applicant.update({
+        where: { id: applicant.id },
+        data: { email, normalizedEmail, ...(live ? { activeEmailKey: normalizedEmail } : {}) },
+      });
+      await tx.registrationResponse.updateMany({
+        where: { applicantId: applicant.id, questionCode: "EMAIL", OR: [{ formContext: "APPLICATION" }, { formContext: null }] },
+        data: { valueText: email },
+      });
+      await tx.applicantStatusHistory.create({
+        data: {
+          applicantId: applicant.id,
+          status: applicant.status,
+          note: `Email address corrected by ${staffName} (was ${maskEmail(applicant.email)}).`,
+        },
+      });
+    });
+    console.info(`[participants] email corrected applicant=${applicant.id} by=${req.user.id}`);
+
+    return res.json({
+      success: true,
+      message: "Email address updated.",
+      email,
+      // The test link can be sent again straight away to people still waiting for the test.
+      canResendTestLink: applicant.status === "ELIGIBLE_PENDING_SKILLS_TEST",
+    });
+  } catch (error) {
+    if (error instanceof RequestError) return res.status(error.status).json({ success: false, message: error.message });
+    if (isActiveIdentityConflict(error)) {
+      return res.status(409).json({ success: false, message: "Another open application already uses this email address. Check the address with the applicant." });
+    }
+    console.error("Update participant email failed:", error);
+    return res.status(500).json({ success: false, message: "We could not update the email address. Please try again." });
+  }
+}
+
 module.exports = {
   STAGES,
+  updateParticipantEmail,
   resendOutcomeEmail,
   listParticipants,
   getParticipantProfile,

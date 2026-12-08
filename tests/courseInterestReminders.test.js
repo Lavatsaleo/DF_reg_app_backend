@@ -20,7 +20,11 @@ const fakePrisma = {
   },
   verificationCode: {
     findMany: async () => [...state.codes].sort((a, b) => b.createdAt - a.createdAt),
-    updateMany: async () => ({ count: 0 }),
+    updateMany: async ({ where, data }) => {
+      const rows = state.codes.filter((row) => row.consumedAt == null && (!where.id?.not || row.id !== where.id.not));
+      rows.forEach((row) => Object.assign(row, data));
+      return { count: rows.length };
+    },
     create: async ({ data }) => { const row = { id: `c${state.codes.length + 1}`, channels: 'EMAIL', createdAt: new Date(), ...data }; state.codes.push(row); return row; },
     update: async ({ where, data }) => Object.assign(state.codes.find((row) => row.id === where.id), data),
   },
@@ -36,7 +40,14 @@ require.cache[prismaPath] = { id: prismaPath, filename: prismaPath, loaded: true
 const emailPath = require.resolve('../src/services/email.service');
 require.cache[emailPath] = {
   id: emailPath, filename: emailPath, loaded: true,
-  exports: { isSmtpConfigured: () => true, sendEmail: async (message) => { state.emails.push(message); return { sent: true }; } },
+  exports: {
+    isSmtpConfigured: () => true,
+    sendEmail: async (message) => {
+      if (state.emailDown) return { sent: false, status: 'FAILED' };
+      state.emails.push(message);
+      return { sent: true };
+    },
+  },
 };
 process.env.BULK_EMAIL_DELAY_MS = '0';
 process.env.FRONTEND_BASE_URL = 'https://digitalfutures.example.org/';
@@ -93,14 +104,14 @@ test('Zambia is closed by default and can be opened from the server settings', (
 test('people can leave an email or phone for a closed country, once per contact', async () => {
   state.interest = [];
   let res = fakeRes();
-  await registerInterest({ body: { country: 'Zambia', email: 'Ann@Example.org', consentToContact: true } }, res);
+  await registerInterest({ body: { country: 'Zambia', email: 'Ann@Example.test', consentToContact: true } }, res);
   assert.equal(res.statusCode, 201);
   assert.equal(state.interest.length, 1);
-  assert.equal(state.interest[0].normalizedEmail, 'ann@example.org');
+  assert.equal(state.interest[0].normalizedEmail, 'ann@example.test');
 
   // Same email again, now with a phone: the entry is updated, not duplicated.
   res = fakeRes();
-  await registerInterest({ body: { country: 'Zambia', email: 'ann@example.org', phone: '+260 97 123 4567', consentToContact: true } }, res);
+  await registerInterest({ body: { country: 'Zambia', email: 'ann@example.test', phone: '+260 97 123 4567', consentToContact: true } }, res);
   assert.equal(res.statusCode, 201);
   assert.equal(state.interest.length, 1);
   assert.equal(state.interest[0].normalizedPhone, '260971234567');
@@ -115,18 +126,18 @@ test('people can leave an email or phone for a closed country, once per contact'
   assert.equal(res.statusCode, 400);
 
   res = fakeRes();
-  await registerInterest({ body: { country: 'Zambia', email: 'b@example.org' } }, res);
+  await registerInterest({ body: { country: 'Zambia', email: 'b@example.test' } }, res);
   assert.equal(res.statusCode, 400, 'agreement to be contacted is required');
 
   res = fakeRes();
-  await registerInterest({ body: { country: 'Kenya', email: 'k@example.org', consentToContact: true } }, res);
+  await registerInterest({ body: { country: 'Kenya', email: 'k@example.test', consentToContact: true } }, res);
   assert.equal(res.statusCode, 409, 'open countries apply instead');
 });
 
 function draft(id, extra = {}) {
   return {
     id, draftReference: `DRAFT-${id}`, pathway: 'PHYSICAL_ACADEMY', status: 'INCOMPLETE',
-    email: `${id}@example.org`, normalizedEmail: `${id}@example.org`, normalizedContactNumber: `0700${id}`,
+    email: `${id}@example.test`, normalizedEmail: `${id}@example.test`, normalizedContactNumber: `0700${id}`,
     normalizedNationalId: null, answers: { COUNTRY: 'Kenya', FIRST_NAME: 'Wanjiru' },
     lastSavedAt: new Date(Date.now() - 48 * HOUR), reminderSentAt: null, ...extra,
   };
@@ -142,7 +153,7 @@ test('reminders go to unfinished applications only, in scope, and not twice in a
     draft('applied'),
     draft('noemail', { email: null }),
   ];
-  state.applicants = [{ activeEmailKey: 'applied@example.org', activePhoneKey: null, activeNationalIdKey: null }];
+  state.applicants = [{ activeEmailKey: 'applied@example.test', activePhoneKey: null, activeNationalIdKey: null }];
 
   const all = await reminders.findDraftsAwaitingReminder(null);
   assert.deepEqual(all.map((d) => d.id).sort(), ['d1', 'd2']);
@@ -199,7 +210,7 @@ test('codes that could not be emailed do not use up the hourly or daily limit', 
   process.env.AUTH_TOKEN_SECRET = process.env.AUTH_TOKEN_SECRET || 'test-secret';
   const { issueVerificationCode } = require('../src/services/verificationCode.service');
   const longAgo = (minutes) => new Date(Date.now() - minutes * 60 * 1000);
-  const subject = { purpose: 'APPLICATION_ACCESS', subjectType: 'DRAFT', subjectId: 'd1', email: 'a@example.org', purposeText: 'continue' };
+  const subject = { purpose: 'APPLICATION_ACCESS', subjectType: 'DRAFT', subjectId: 'd1', email: 'a@example.test', purposeText: 'continue' };
 
   // Ten failed attempts during the email outage, the last one 2 minutes ago.
   state.codes = Array.from({ length: 10 }, (_, i) => ({ id: `old${i}`, channels: 'NONE', createdAt: longAgo(2 + i * 5) }));
@@ -210,4 +221,28 @@ test('codes that could not be emailed do not use up the hourly or daily limit', 
   // Five codes that did arrive in the last hour still hit the limit.
   state.codes = Array.from({ length: 5 }, (_, i) => ({ id: `ok${i}`, channels: 'email', createdAt: longAgo(2 + i * 5) }));
   assert.deepEqual(await issueVerificationCode(subject), { issued: false, reason: 'hourly_limit' });
+});
+
+test('a resend that cannot be emailed leaves the earlier code working', async () => {
+  process.env.AUTH_TOKEN_SECRET = process.env.AUTH_TOKEN_SECRET || 'test-secret';
+  const { issueVerificationCode } = require('../src/services/verificationCode.service');
+  const subject = { purpose: 'APPLICATION_ACCESS', subjectType: 'DRAFT', subjectId: 'd2', email: 'b@example.test', purposeText: 'continue' };
+  const earlier = { id: 'earlier', channels: 'EMAIL', createdAt: new Date(Date.now() - 3 * 60 * 1000), consumedAt: null };
+
+  state.codes = [earlier];
+  state.emailDown = true;
+  try {
+    const failed = await issueVerificationCode(subject);
+    assert.equal(failed.issued, false);
+    assert.equal(earlier.consumedAt, null, 'the code already in the inbox still works');
+    assert.ok(state.codes.find((row) => row.id !== 'earlier').consumedAt, 'the unsent code is closed');
+  } finally {
+    state.emailDown = false;
+  }
+
+  state.codes = [{ ...earlier, consumedAt: null }];
+  const sent = await issueVerificationCode(subject);
+  assert.deepEqual(sent, { issued: true });
+  assert.ok(state.codes[0].consumedAt, 'a delivered new code replaces the earlier one');
+  assert.equal(state.codes[1].consumedAt, undefined);
 });

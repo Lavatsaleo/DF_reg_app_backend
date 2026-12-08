@@ -46,10 +46,20 @@ const AFTER_REVIEW_LINES = [
   "The next step is the Basic IT Skills Test.",
 ];
 
+// For an application held for a manual check: the applicant was never told it could not go forward.
+const AFTER_CHECK_LINES = [
+  "Our team has checked your application. You are eligible to continue your application.",
+  "The next step is the Basic IT Skills Test.",
+];
+
 // Added to links sent late in bulk (for example after an email outage).
 const DELAYED_SEND_LINE = "We are sorry this email is late: a technical problem stopped us sending it earlier. Your new link below works for the full time shown.";
 
-function buildInviteEmail({ applicant, invitationUrl, expiresAt, requestedByApplicant = false, afterEligibilityReview = false, delayedSend = false }) {
+// Added to links sent again after the test would not open (the question bank was missing on the server).
+// Worded so it also reads correctly for anyone who had not tried their link yet.
+const RESENT_AFTER_PROBLEM_LINE = "If your earlier test link did not open for you, we are sorry: a technical problem stopped the test from loading. It is fixed now. Please use the new link below, as your earlier link no longer works.";
+
+function buildInviteEmail({ applicant, invitationUrl, expiresAt, requestedByApplicant = false, afterEligibilityReview = false, afterEligibilityCheck = false, delayedSend = false, resentAfterProblem = false }) {
   const fullName = `${applicant.firstName || ""} ${applicant.lastName || ""}`.trim() || "Applicant";
   // With a 24-hour link the time matters too. Times are in UTC, so the email says so.
   const expiryText = requestedByApplicant
@@ -69,19 +79,21 @@ function buildInviteEmail({ applicant, invitationUrl, expiresAt, requestedByAppl
     "If the time runs out, the test ends and the answers you have given are submitted.",
   ];
 
-  const subject = afterEligibilityReview
+  const subject = afterEligibilityReview || afterEligibilityCheck
     ? `Good news: you can continue your Digital Futures application (test link expires in ${validity})`
     : requestedByApplicant
       ? `Your new Basic IT Skills Test link: it expires in ${validity}`
       : `Basic IT Skills Test: your link expires in ${validity}`;
   const openingLines = [
-    ...(afterEligibilityReview
+    ...(afterEligibilityCheck
+      ? AFTER_CHECK_LINES
+      : afterEligibilityReview
       ? AFTER_REVIEW_LINES
       : [
         "Thank you for applying to the Digital Futures registration portal.",
         "You have passed the initial eligibility screening and are invited to complete the Basic IT Skills Test.",
       ]),
-    ...(delayedSend ? [DELAYED_SEND_LINE] : []),
+    ...(resentAfterProblem ? [RESENT_AFTER_PROBLEM_LINE] : delayedSend ? [DELAYED_SEND_LINE] : []),
   ];
   const text = [
     `Dear ${fullName},`,
@@ -154,7 +166,7 @@ async function createBasicSkillsTestInvitation(tx, applicant, { requestedByAppli
   };
 }
 
-async function sendBasicSkillsTestInvitation(applicant, invitation, { afterEligibilityReview = false, delayedSend = false } = {}) {
+async function sendBasicSkillsTestInvitation(applicant, invitation, { afterEligibilityReview = false, afterEligibilityCheck = false, delayedSend = false, resentAfterProblem = false } = {}) {
   if (!invitation) return null;
 
   const emailContent = buildInviteEmail({
@@ -163,7 +175,9 @@ async function sendBasicSkillsTestInvitation(applicant, invitation, { afterEligi
     expiresAt: invitation.expiresAt,
     requestedByApplicant: Boolean(invitation.requestedByApplicant),
     afterEligibilityReview,
+    afterEligibilityCheck,
     delayedSend,
+    resentAfterProblem,
   });
 
   try {
@@ -205,14 +219,16 @@ async function sendBasicSkillsTestInvitation(applicant, invitation, { afterEligi
   }
 }
 
-async function createAndSendBasicSkillsTestInvitation(applicant, options = {}) {
+// options: how the link is made (requestedByApplicant); emailOptions: extra wording for the email.
+async function createAndSendBasicSkillsTestInvitation(applicant, options = {}, emailOptions = {}) {
   const invitationData = await prisma.$transaction(async (tx) =>
     createBasicSkillsTestInvitation(tx, applicant, options)
   );
 
   const emailResult = await sendBasicSkillsTestInvitation(
     applicant,
-    invitationData.invitation
+    invitationData.invitation,
+    emailOptions
   );
 
   return {

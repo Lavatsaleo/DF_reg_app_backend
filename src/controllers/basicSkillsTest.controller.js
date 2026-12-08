@@ -452,6 +452,12 @@ async function withTestSession(req, res, failureMessage, action) {
     return await action({ applicant, invitation, attempt: prepared.attempt, reply, replySubmitted });
   } catch (error) {
     console.error(`${failureMessage}:`, error);
+    if (error.code === "QUESTION_BANK_NOT_READY") {
+      return res.status(503).json({
+        success: false,
+        message: "The Basic IT skills test is not ready yet. Please try again later, or contact the programme team in your country.",
+      });
+    }
     return res.status(500).json({ success: false, message: `${failureMessage}. Please try again.` });
   }
 }
@@ -625,17 +631,21 @@ async function listBasicSkillsTestInvitationDelivery(req, res) {
     const countryFilter = getRequestedApplicantCountryFilter(req.user, req.query.country);
 
     const applicants = await prisma.applicant.findMany({
+      // Everyone still waiting to take the test (people moved on, or out, are no longer listed).
       where: {
         ...countryFilter,
         pathway: { in: ["PHYSICAL_ACADEMY", "VIRTUAL_ACADEMY"] },
-        isEligible: true,
+        status: "ELIGIBLE_PENDING_SKILLS_TEST",
       },
       select: {
         id: true,
         applicationReference: true,
+        participantCode: true,
         pathway: true,
         country: true,
         email: true,
+        contactNumber: true,
+        alternativeContactNumber: true,
         createdAt: true,
         skillsTestAttempts: {
           where: { status: "SUBMITTED" },
@@ -659,7 +669,7 @@ async function listBasicSkillsTestInvitationDelivery(req, res) {
         },
       },
       orderBy: { createdAt: "desc" },
-      take: 200,
+      take: 1000,
     });
 
     const records = applicants.map((applicant) => {
@@ -678,9 +688,14 @@ async function listBasicSkillsTestInvitationDelivery(req, res) {
       return {
         applicantId: applicant.id,
         applicationReference: applicant.applicationReference,
+        participantCode: applicant.participantCode,
         pathway: applicant.pathway,
         country: applicant.country,
         emailTo: invitation?.emailTo || applicant.email || null,
+        // The address on the application now (it may have been corrected since the link was sent).
+        currentEmail: applicant.email || null,
+        contactNumber: applicant.contactNumber || null,
+        alternativeContactNumber: applicant.alternativeContactNumber || null,
         status,
         createdAt: invitation?.createdAt || applicant.createdAt,
         sentAt: invitation?.sentAt || null,
@@ -747,7 +762,9 @@ async function sendBasicSkillsTestInvitationForApplicant(req, res) {
       });
     }
 
-    const invitationResult = await createAndSendBasicSkillsTestInvitation(applicant);
+    // An applicant who already had a link emailed to them gets a short apology in case it did not open.
+    const hadSentLink = (applicant.skillsTestInvitations || []).some((invitation) => invitation.sentAt);
+    const invitationResult = await createAndSendBasicSkillsTestInvitation(applicant, {}, { resentAfterProblem: hadSentLink });
 
     return res.status(201).json({
       success: true,
@@ -820,34 +837,41 @@ function getBulkScope(req) {
   return { countryFilter, country: countryFilter.country || null };
 }
 
-async function getBulkTestLinkStatus(req, res) {
-  try {
-    const { countryFilter } = getBulkScope(req);
-    return res.json({ success: true, ...(await getBulkResendStatus({ user: req.user, countryFilter })) });
-  } catch (error) {
-    console.error("Bulk test-link status error:", error);
-    return res.status(500).json({ success: false, message: "Unable to check who is waiting for a test link." });
-  }
+// group: "waiting" (link never reached them or expired) or "unopened" (link sent but never opened).
+function getBulkTestLinkStatus(group) {
+  return async (req, res) => {
+    try {
+      const { countryFilter } = getBulkScope(req);
+      return res.json({ success: true, ...(await getBulkResendStatus({ user: req.user, countryFilter, group })) });
+    } catch (error) {
+      console.error("Bulk test-link status error:", error);
+      return res.status(500).json({ success: false, message: "Unable to check who is waiting for a test link." });
+    }
+  };
 }
 
-async function startBulkTestLinkResend(req, res) {
-  try {
-    const { countryFilter, country } = getBulkScope(req);
-    const job = await startBulkResend({ user: req.user, countryFilter, country });
-    return res.status(202).json({ success: true, job });
-  } catch (error) {
-    if (error.statusCode) return res.status(error.statusCode).json({ success: false, message: error.message });
-    console.error("Bulk test-link start error:", error);
-    return res.status(500).json({ success: false, message: "Unable to start sending test links." });
-  }
+function startBulkTestLinkResend(group) {
+  return async (req, res) => {
+    try {
+      const { countryFilter, country } = getBulkScope(req);
+      const job = await startBulkResend({ user: req.user, countryFilter, country, group });
+      return res.status(202).json({ success: true, job });
+    } catch (error) {
+      if (error.statusCode) return res.status(error.statusCode).json({ success: false, message: error.message });
+      console.error("Bulk test-link start error:", error);
+      return res.status(500).json({ success: false, message: "Unable to start sending test links." });
+    }
+  };
 }
 
-function stopBulkTestLinkResend(req, res) {
-  try {
-    return res.json({ success: true, job: stopBulkResend({ user: req.user }) });
-  } catch (error) {
-    return res.status(error.statusCode || 500).json({ success: false, message: error.message });
-  }
+function stopBulkTestLinkResend(group) {
+  return (req, res) => {
+    try {
+      return res.json({ success: true, job: stopBulkResend({ user: req.user, group }) });
+    } catch (error) {
+      return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+    }
+  };
 }
 
 module.exports = {

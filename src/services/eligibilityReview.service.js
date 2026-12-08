@@ -10,6 +10,10 @@
  *    review, they are eligible and can continue. The automatic re-check will not close it again.
  *  - TERMINATE: the "not eligible" result is confirmed. If the applicant was never told why, the
  *    reasons are emailed now.
+ *
+ * The same two decisions close an application that was held for a manual check (age not given,
+ * education "Other", location outside the area). Those applicants were never told anything, so the
+ * Continue email does not mention an earlier "could not go forward" email.
  */
 const prisma = require("../config/prisma");
 const { sendEmail } = require("./email.service");
@@ -19,7 +23,12 @@ const { canAccessCountry } = require("../utils/countryAccess");
 const { buildActiveIdentityKeys, findActiveApplication, isActiveIdentityConflict } = require("../utils/applicationIdentity");
 const { createBasicSkillsTestInvitation, sendBasicSkillsTestInvitation } = require("./basicSkillsTestInvitation.service");
 const { sendApplicationOutcome } = require("./applicationOutcome.service");
-const { describeIneligibilityReasons } = require("./committeeEligibility.service");
+const {
+  describeIneligibilityReasons,
+  isAwaitingEligibilityCheck,
+  NEEDS_CHECK_STATUSES,
+} = require("./committeeEligibility.service");
+const { RELEASE_ACTIVE_IDENTITY } = require("../utils/applicationIdentity");
 const { assignApplicantToLeastLoadedMember } = require("./committeeAssignment.service");
 
 const DECISIONS = ["CONTINUE", "TERMINATE"];
@@ -61,20 +70,32 @@ function reviewerName(user) {
   return String(user?.fullName || user?.email || "Staff").slice(0, 191);
 }
 
+// The database condition for "still waiting for this decision", so only one of two staff wins.
+function openForDecisionWhere(applicant) {
+  if (isAwaitingEligibilityCheck(applicant)) {
+    return { id: applicant.id, status: { in: NEEDS_CHECK_STATUSES }, screeningStatus: "PENDING_REVIEW", eligibilityReviewDecision: null };
+  }
+  return { id: applicant.id, status: "INELIGIBLE" };
+}
+
 // Email for a continued application that does not need a test link.
-function buildContinuedEmail(applicant, { status }) {
+function buildContinuedEmail(applicant, { status, afterCheck = false }) {
   const name = applicant.firstName || "Applicant";
   const pathway = PATHWAY_TITLES[applicant.pathway] || "Digital Futures";
   const contact = COUNTRY_CONTACTS[applicant.country]?.questions || null;
   const nextStep = status === "SKILLS_TEST_COMPLETED_PENDING_REVIEW"
     ? "You have already completed the Basic IT Skills Test, so your application now goes to the selection committee for review."
     : "Your application now goes to the selection committee for review.";
-  const lines = [
-    `Our team has looked at your ${pathway} application again. After this review, you are eligible to continue your application.`,
-    "Please ignore the earlier email that said your application could not go forward.",
-    nextStep,
+  const lines = afterCheck
+    ? [`Our team has checked your ${pathway} application. You are eligible to continue your application.`, nextStep]
+    : [
+      `Our team has looked at your ${pathway} application again. After this review, you are eligible to continue your application.`,
+      "Please ignore the earlier email that said your application could not go forward.",
+      nextStep,
+    ];
+  lines.push(
     "We will email you when there is a decision. You can also follow your application on the Check status page of the Digital Futures website.",
-  ];
+  );
   const contactLine = contact ? `If you have any questions, email ${contact}.` : "";
   const subject = "Good news: you can continue your Digital Futures application";
   const text = [
@@ -101,10 +122,10 @@ function buildContinuedEmail(applicant, { status }) {
   return { subject, text, html };
 }
 
-async function sendContinuedEmail(applicant, status) {
+async function sendContinuedEmail(applicant, status, afterCheck = false) {
   if (!applicant.email) return { sent: false, status: "NO_EMAIL" };
   try {
-    const result = await sendEmail({ to: applicant.email, ...buildContinuedEmail(applicant, { status }) });
+    const result = await sendEmail({ to: applicant.email, ...buildContinuedEmail(applicant, { status, afterCheck }) });
     return { sent: Boolean(result?.sent), status: result?.sent ? "SENT" : "FAILED", reason: result?.reason || null };
   } catch (error) {
     return { sent: false, status: "FAILED", reason: error.message };
@@ -128,6 +149,7 @@ async function loadApplicantForReview(applicantId, user) {
 async function continueApplication(applicant, { note, user }) {
   const status = getContinuedStatus(applicant, applicant.skillsTestAttempts.length > 0);
   const needsTestLink = status === "ELIGIBLE_PENDING_SKILLS_TEST";
+  const afterCheck = isAwaitingEligibilityCheck(applicant);
   const reasons = describeIneligibilityReasons(applicant);
   const reviewedAt = new Date();
 
@@ -142,9 +164,10 @@ async function continueApplication(applicant, { note, user }) {
 
       // Only one decision wins if two staff act at once.
       const claimed = await tx.applicant.updateMany({
-        where: { id: applicant.id, status: "INELIGIBLE" },
+        where: openForDecisionWhere(applicant),
         data: {
           status,
+          ...(afterCheck ? { eligibilityDetails: { ...(applicant.eligibilityDetails || {}), neededCheck: true } } : {}),
           isEligible: true,
           screeningStatus: "ELIGIBLE",
           ...buildActiveIdentityKeys(applicant, status),
@@ -160,7 +183,7 @@ async function continueApplication(applicant, { note, user }) {
           eligibilityReviewedByName: reviewerName(user),
         },
       });
-      if (!claimed.count) throw reviewError(409, "This application is no longer marked not eligible. Refresh the list.");
+      if (!claimed.count) throw reviewError(409, "This application is no longer waiting for this decision. Refresh the list.");
 
       await tx.applicantStatusHistory.create({
         data: {
@@ -169,7 +192,7 @@ async function continueApplication(applicant, { note, user }) {
           note: [
             `Eligibility reviewed by ${reviewerName(user)}: application continued after review.`,
             `Staff note: ${note}`,
-            reasons.length ? `Reasons the system gave for "not eligible":\n${reasons.map((item) => `- ${item}`).join("\n")}` : "",
+            reasons.length ? `${afterCheck ? "Answers the system could not check" : "Reasons the system gave for \"not eligible\""}:\n${reasons.map((item) => `- ${item}`).join("\n")}` : "",
           ].filter(Boolean).join("\n"),
         },
       });
@@ -207,8 +230,8 @@ async function continueApplication(applicant, { note, user }) {
   }
 
   const email = outcome.invitation
-    ? await sendBasicSkillsTestInvitation(outcome.updated, outcome.invitation, { afterEligibilityReview: true })
-    : await sendContinuedEmail(outcome.updated, status);
+    ? await sendBasicSkillsTestInvitation(outcome.updated, outcome.invitation, afterCheck ? { afterEligibilityCheck: true } : { afterEligibilityReview: true })
+    : await sendContinuedEmail(outcome.updated, status, afterCheck);
 
   return {
     decision: "CONTINUE",
@@ -217,6 +240,58 @@ async function continueApplication(applicant, { note, user }) {
     emailSent: Boolean(email?.sent),
     emailStatus: email?.status || null,
     assignedToCommittee,
+  };
+}
+
+// Closes an application that was held for a manual check: it becomes "not eligible".
+async function terminateCheckedApplication(applicant, { note, user }) {
+  const reviewedAt = new Date();
+  // The submission feedback for these answers only says they "need a manual check", so it is not reused.
+  const feedback = ["Our team has checked your answers. Unfortunately, your application does not meet one or more of the requirements for this pathway."];
+
+  const claimed = await prisma.applicant.updateMany({
+    where: openForDecisionWhere(applicant),
+    data: {
+      status: "INELIGIBLE",
+      isEligible: false,
+      screeningStatus: "NOT_ELIGIBLE",
+      eligibilityDetails: { ...(applicant.eligibilityDetails || {}), neededCheck: true },
+      rejectionReasonCode: "NOT_ELIGIBLE",
+      rejectionReason: feedback.join(" "),
+      rejectionEmailStatus: "NOT_SENT",
+      ...RELEASE_ACTIVE_IDENTITY,
+      eligibilityReviewDecision: "TERMINATE",
+      eligibilityReviewNote: note,
+      eligibilityReviewedAt: reviewedAt,
+      eligibilityReviewedById: user?.id || null,
+      eligibilityReviewedByName: reviewerName(user),
+    },
+  });
+  if (!claimed.count) throw reviewError(409, "This application is no longer waiting for this decision. Refresh the list.");
+
+  const reasons = describeIneligibilityReasons(applicant);
+  await prisma.applicantStatusHistory.create({
+    data: {
+      applicantId: applicant.id,
+      status: "INELIGIBLE",
+      note: [
+        `Eligibility checked by ${reviewerName(user)}: application terminated (not eligible).`,
+        `Staff note: ${note}`,
+        reasons.length ? `Answers the system could not check:\n${reasons.map((item) => `- ${item}`).join("\n")}` : "",
+      ].filter(Boolean).join("\n"),
+    },
+  });
+
+  const email = await sendApplicationOutcome(
+    { ...applicant, status: "INELIGIBLE", rejectionReason: feedback.join(" ") },
+    { kind: "NOT_ELIGIBLE", reasonCode: "NOT_ELIGIBLE", reasons: feedback }
+  );
+  return {
+    decision: "TERMINATE",
+    status: "INELIGIBLE",
+    emailSent: Boolean(email?.sent),
+    emailStatus: email?.status || null,
+    alreadyTold: false,
   };
 }
 
@@ -275,12 +350,14 @@ async function reviewIneligibleApplicant({ applicantId, decision, note, user }) 
   if (checked.error) throw reviewError(400, checked.error);
 
   const applicant = await loadApplicantForReview(applicantId, user);
-  if (applicant.status !== "INELIGIBLE") {
-    throw reviewError(409, "This application is no longer marked not eligible. Refresh the list.");
+  const needsCheck = isAwaitingEligibilityCheck(applicant);
+  if (applicant.status !== "INELIGIBLE" && !needsCheck) {
+    throw reviewError(409, "This application is no longer waiting for this decision. Refresh the list.");
   }
 
-  return checked.decision === "CONTINUE"
-    ? continueApplication(applicant, { note: checked.note, user })
+  if (checked.decision === "CONTINUE") return continueApplication(applicant, { note: checked.note, user });
+  return needsCheck
+    ? terminateCheckedApplication(applicant, { note: checked.note, user })
     : terminateApplication(applicant, { note: checked.note, user });
 }
 

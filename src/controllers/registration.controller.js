@@ -1,4 +1,5 @@
 const prisma = require("../config/prisma");
+const { getEmailProblem } = require("../utils/emailCheck");
 const { uploadDocument, detectFileType, normalizeDocumentType } = require("../services/fileUpload.service");
 const { createRateLimiter } = require("../middleware/security.middleware");
 const registrationFormQuestions = require("../data/registrationFormQuestions");
@@ -404,6 +405,15 @@ function validateQuestionFormats(responses = [], questions = registrationFormQue
       (Array.isArray(answer) && answer.length === 0);
 
     if (isEmpty) continue;
+
+    // An address our emails (test link, codes, decisions) can reach.
+    if (question.responseType === "EMAIL") {
+      const emailProblem = getEmailProblem(answer);
+      if (emailProblem) {
+        invalidQuestions.push({ questionCode: question.questionCode, questionText: question.questionText, message: emailProblem });
+        continue;
+      }
+    }
 
     if (question.validationType === "PERSON_NAME" && !isValidPersonName(answer)) {
       invalidQuestions.push({
@@ -1258,7 +1268,7 @@ async function saveRegistrationDraft(req, res) {
     const normalizedNationalId = normalizeNationalId(country, answers.NATIONAL_ID_NUMBER);
 
     // A saved draft is reopened with a code sent to its email, so it needs both before it is saved to the portal.
-    if (!normalizedContactNumber || !normalizedEmail) {
+    if (!normalizedContactNumber || !normalizedEmail || getEmailProblem(email)) {
       return res.status(400).json({
         success: false,
         message: "Enter your mobile number and email address before saving to the portal.",
@@ -1812,9 +1822,13 @@ async function submitRegistration(req, res) {
     }
 
     const uploadedDocuments = [];
+    let documentsFailed = 0;
 
-    if (req.files && req.files.length > 0) {
-      for (const file of req.files) {
+    // The application is already saved. A storage problem must not turn into "Failed to submit": the
+    // applicant would try again and be told they already have an application. Staff can ask for the
+    // document later; the failure is logged.
+    for (const file of req.files || []) {
+      try {
         const uploadedFile = await uploadDocument(
           file,
           applicant.id,
@@ -1836,6 +1850,9 @@ async function submitRegistration(req, res) {
         });
 
         uploadedDocuments.push(savedDocument);
+      } catch (uploadError) {
+        documentsFailed += 1;
+        console.error("Document upload after submission failed:", { applicantId: applicant.id, error: uploadError.message });
       }
     }
 
@@ -1878,6 +1895,7 @@ async function submitRegistration(req, res) {
       eligibilityReasonCodes: canTrackApplication ? applicant.eligibilityReasonCodes : [],
       eligibilityDetails: canTrackApplication ? applicant.eligibilityDetails : null,
       documentsUploaded: uploadedDocuments.length,
+      documentsFailed,
       requiresBasicSkillsTest: applicant.isEligible && pathwayRequiresBasicSkillsTest(applicant.pathway),
       testInvitationEmailSent: Boolean(testInvitationEmailResult?.sent),
       testInvitationEmailStatus: testInvitationEmailResult?.status || null,
@@ -1921,8 +1939,9 @@ async function submitRegistration(req, res) {
         eligibilityReasonCodes: canTrackApplication ? applicant.eligibilityReasonCodes : [],
         eligibilityDetails: canTrackApplication ? applicant.eligibilityDetails : null,
         documentsUploaded: uploadedDocuments.length,
+        documentsFailed,
         requiresBasicSkillsTest: applicant.isEligible && pathwayRequiresBasicSkillsTest(applicant.pathway),
-            testInvitationEmailSent: Boolean(testInvitationEmailResult?.sent),
+        testInvitationEmailSent: Boolean(testInvitationEmailResult?.sent),
         testInvitationEmailStatus: testInvitationEmailResult?.status || null,
         nextStepMessage:
           applicant.status === "ELIGIBLE_PENDING_SKILLS_TEST"

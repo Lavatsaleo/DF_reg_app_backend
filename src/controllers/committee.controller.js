@@ -7,7 +7,8 @@ const {
   sendApplicationOutcome,
 } = require("../services/applicationOutcome.service");
 const {
-  READY_FOR_COMMITTEE_STATUS,
+  readyForCommitteeWhere,
+  isReadyForCommittee,
   PENDING_ASSIGNMENT_STATUSES,
   assignApplicantToLeastLoadedMember,
   assignReadyApplicants,
@@ -19,7 +20,10 @@ const { parseCourseChoice } = require("../utils/courseChoice");
 const { QUESTION_SETS } = require("../data/applicationFormQuestions");
 const {
   describeIneligibilityReasons,
+  describeReasonsForList,
   removeIneligibleFromCommittee,
+  needsCheckWhere,
+  isAwaitingEligibilityCheck,
 } = require("../services/committeeEligibility.service");
 const { reviewIneligibleApplicant } = require("../services/eligibilityReview.service");
 const { getAttemptPassMark } = require("../data/basicSkillsTestQuestions");
@@ -939,17 +943,10 @@ async function getCommitteeOverview(req, res) {
         include: { staffUsers: true },
       }),
       prisma.applicant.count({
-        where: {
-          ...applicantCountryFilter,
-          status: READY_FOR_COMMITTEE_STATUS,
-        },
+        where: readyForCommitteeWhere(applicantCountryFilter),
       }),
       prisma.applicant.count({
-        where: {
-          ...applicantCountryFilter,
-          status: READY_FOR_COMMITTEE_STATUS,
-          committeeAssignments: { none: {} },
-        },
+        where: readyForCommitteeWhere(applicantCountryFilter, { committeeAssignments: { none: {} } }),
       }),
       prisma.committeeAssignment.groupBy({
         by: ["status"],
@@ -1305,30 +1302,42 @@ async function listIneligibleApplicants(req, res) {
 
     const applicantCountryFilter = getRequestedApplicantCountryFilter(req.user, req.query.country);
     const pathway = toSafeString(req.query.pathway).toUpperCase();
-    // Not eligible now, plus those staff reviewed and continued (kept so the decision stays visible).
+    // Not eligible now, applications waiting for a manual eligibility check, and those staff reviewed
+    // and continued (kept so the decision stays visible).
     const applicants = await prisma.applicant.findMany({
       where: {
-        ...applicantCountryFilter,
-        OR: [{ status: "INELIGIBLE" }, { eligibilityReviewDecision: "CONTINUE" }],
-        ...(RANKING_PATHWAYS.includes(pathway) ? { pathway } : {}),
+        AND: [
+          applicantCountryFilter,
+          RANKING_PATHWAYS.includes(pathway) ? { pathway } : {},
+          { OR: [{ status: "INELIGIBLE" }, { eligibilityReviewDecision: "CONTINUE" }, needsCheckWhere()] },
+        ],
       },
       orderBy: { updatedAt: "desc" },
       take: 1000,
     });
+    const reasonsById = await describeReasonsForList(applicants);
 
     return res.json({
       success: true,
       applicants: applicants.map((applicant) => {
         const removed = applicant.eligibilityDetails?.removedFromCommittee || null;
+        const needsCheck = isAwaitingEligibilityCheck(applicant);
+        let source = removed ? "REMOVED_FROM_COMMITTEE" : "AT_APPLICATION";
+        let sourceLabel = removed
+          ? removed.hadOpenReview ? "Removed from committee review" : "Found when re-checked against the current rules"
+          : "Not eligible when they applied";
+        if (needsCheck || applicant.eligibilityDetails?.neededCheck) {
+          source = "NEEDS_CHECK";
+          sourceLabel = "Needs a check: some answers could not be checked automatically";
+        }
         return {
           ...summarizeApplicant(applicant, req.user),
-          reasons: describeIneligibilityReasons(applicant),
-          source: removed ? "REMOVED_FROM_COMMITTEE" : "AT_APPLICATION",
-          sourceLabel: removed
-            ? removed.hadOpenReview ? "Removed from committee review" : "Stopped before committee review"
-            : "Not eligible when they applied",
+          reasons: reasonsById.get(applicant.id) || describeIneligibilityReasons(applicant),
+          needsCheck,
+          source,
+          sourceLabel,
           decidedAt: removed?.at || applicant.screenedAt || applicant.createdAt,
-          emailStatus: applicant.rejectionEmailStatus || null,
+          emailStatus: needsCheck ? "NOT_SENT" : applicant.rejectionEmailStatus || null,
           currentStatus: applicant.status,
           review: applicant.eligibilityReviewDecision
             ? {
@@ -1437,11 +1446,7 @@ async function listUnassignedReadyApplicants(req, res) {
     await removeIneligibleFromCommittee({ country: getRequestedCountry(req.user, req.query.country) });
     const applicantCountryFilter = getRequestedApplicantCountryFilter(req.user, req.query.country);
     const applicants = await prisma.applicant.findMany({
-      where: {
-        ...applicantCountryFilter,
-        status: READY_FOR_COMMITTEE_STATUS,
-        committeeAssignments: { none: {} },
-      },
+      where: readyForCommitteeWhere(applicantCountryFilter, { committeeAssignments: { none: {} } }),
       orderBy: { updatedAt: "asc" },
       include: {
         skillsTestAttempts: {
@@ -1517,6 +1522,13 @@ async function assignSingleApplicant(req, res) {
       return res.status(403).json({
         success: false,
         message: "You can only assign applicants from your assigned country.",
+      });
+    }
+
+    if (!isReadyForCommittee(applicant)) {
+      return res.status(409).json({
+        success: false,
+        message: "This applicant is not ready for committee review yet. Refresh the list.",
       });
     }
 

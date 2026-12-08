@@ -69,12 +69,6 @@ async function issueVerificationCode({ purpose, subjectType, subjectId, email, p
   const code = generateCode();
   const expiresAt = new Date(now + CODE_TTL_MINUTES * 60 * 1000);
 
-  // Only the newest code works.
-  await prisma.verificationCode.updateMany({
-    where: { purpose, subjectType, subjectId, consumedAt: null },
-    data: { consumedAt: new Date(now) },
-  });
-
   const record = await prisma.verificationCode.create({
     data: {
       purpose,
@@ -95,8 +89,21 @@ async function issueVerificationCode({ purpose, subjectType, subjectId, email, p
 
   await prisma.verificationCode.update({
     where: { id: record.id },
-    data: { channels: delivery.channels.filter((item) => item.sent).map((item) => item.channel).join(",") || "NONE" },
+    data: {
+      channels: delivery.channels.filter((item) => item.sent).map((item) => item.channel).join(",") || "NONE",
+      // A code that never reached the person is closed at once.
+      ...(delivery.sent ? {} : { consumedAt: new Date() }),
+    },
   });
+
+  // Only the newest delivered code works. Earlier codes are closed only once the new one has gone
+  // out, so a failed resend does not take away a code the person may still have.
+  if (delivery.sent) {
+    await prisma.verificationCode.updateMany({
+      where: { purpose, subjectType, subjectId, consumedAt: null, id: { not: record.id } },
+      data: { consumedAt: new Date() },
+    });
+  }
 
   if (!delivery.sent) {
     console.warn("[verification-code] not delivered", {

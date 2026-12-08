@@ -6,6 +6,7 @@ const {
   getParticipantProfile,
   downloadParticipantDocument,
   resendOutcomeEmail,
+  updateParticipantEmail,
 } = require("../controllers/participants.controller");
 
 // Mounted at /api/participants. Super admins (all countries) and country admins (their own).
@@ -16,5 +17,7 @@ router.get("/", listParticipants);
 router.get("/:participantId", getParticipantProfile);
 router.get("/:participantId/documents/:documentId", downloadParticipantDocument);
 router.post("/:participantId/outcome-email", rateLimits.adminPasswordReset, resendOutcomeEmail);
+// Correct a misspelled email address (only the email can be changed here).
+router.patch("/:participantId/email", updateParticipantEmail);
 
 module.exports = router;

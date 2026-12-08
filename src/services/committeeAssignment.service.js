@@ -5,6 +5,38 @@ const { ensureEligibleForCommittee } = require("./committeeEligibility.service")
 const READY_FOR_COMMITTEE_STATUS = "SKILLS_TEST_COMPLETED_PENDING_REVIEW";
 const PENDING_ASSIGNMENT_STATUSES = ["ASSIGNED", "IN_REVIEW"];
 
+/*
+ * Who is ready for a reviewer: academy applicants who finished the Basic IT Skills Test, and eligible
+ * Digital Entrepreneurship applicants (that pathway has no test, so they are ready once they apply).
+ * A Digital Entrepreneurship applicant who applied while no committee member was set up for their
+ * country is picked up here later.
+ */
+const READY_FOR_COMMITTEE_WHERE = {
+  OR: [
+    { status: READY_FOR_COMMITTEE_STATUS },
+    {
+      status: "PENDING_REVIEW",
+      pathway: "DIGITAL_ENTREPRENEURSHIP",
+      OR: [{ screeningStatus: "ELIGIBLE" }, { eligibilityReviewDecision: "CONTINUE" }],
+    },
+  ],
+};
+
+// The "ready for a reviewer" filter combined with other conditions (country, no assignment yet ...).
+function readyForCommitteeWhere(...conditions) {
+  return { AND: [...conditions.filter((item) => item && Object.keys(item).length), READY_FOR_COMMITTEE_WHERE] };
+}
+
+function isReadyForCommittee(applicant) {
+  if (!applicant) return false;
+  if (applicant.status === READY_FOR_COMMITTEE_STATUS) return true;
+  return (
+    applicant.status === "PENDING_REVIEW" &&
+    applicant.pathway === "DIGITAL_ENTREPRENEURSHIP" &&
+    (applicant.screeningStatus === "ELIGIBLE" || applicant.eligibilityReviewDecision === "CONTINUE")
+  );
+}
+
 function getDbClient(tx) {
   return tx || prisma;
 }
@@ -148,13 +180,7 @@ async function assignReadyApplicants({ tx, country = null } = {}) {
   const countryWhere = getCountryWhere(country);
 
   const applicants = await db.applicant.findMany({
-    where: {
-      ...countryWhere,
-      status: READY_FOR_COMMITTEE_STATUS,
-      committeeAssignments: {
-        none: {},
-      },
-    },
+    where: readyForCommitteeWhere(countryWhere, { committeeAssignments: { none: {} } }),
     orderBy: {
       updatedAt: "asc",
     },
@@ -167,7 +193,9 @@ async function assignReadyApplicants({ tx, country = null } = {}) {
       applicantId: applicant.id,
       tx: db,
       assignedByType: "SYSTEM",
-      reason: "Bulk automatic assignment from committee chairperson dashboard.",
+      reason: applicant.pathway === "DIGITAL_ENTREPRENEURSHIP"
+        ? "Digital Entrepreneurship application (no Basic IT Skills Test) assigned from the committee dashboard."
+        : "Bulk automatic assignment from committee chairperson dashboard.",
     });
 
     results.push({
@@ -182,6 +210,9 @@ async function assignReadyApplicants({ tx, country = null } = {}) {
 
 module.exports = {
   READY_FOR_COMMITTEE_STATUS,
+  READY_FOR_COMMITTEE_WHERE,
+  readyForCommitteeWhere,
+  isReadyForCommittee,
   PENDING_ASSIGNMENT_STATUSES,
   assignApplicantToLeastLoadedMember,
   assignReadyApplicants,

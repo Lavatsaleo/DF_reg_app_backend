@@ -36,9 +36,11 @@ router.get(
 );
 
 // Send links to everyone waiting for one (runs in the background; poll the status for progress).
-router.get("/invitations/bulk-resend", requireAuth, requireRoles("ADMIN", "COUNTRY_ADMIN"), getBulkTestLinkStatus);
-router.post("/invitations/bulk-resend", requireAuth, requireRoles("ADMIN", "COUNTRY_ADMIN"), startBulkTestLinkResend);
-router.post("/invitations/bulk-resend/stop", requireAuth, requireRoles("ADMIN", "COUNTRY_ADMIN"), stopBulkTestLinkResend);
+for (const [path, group] of [["/invitations/bulk-resend", "waiting"], ["/invitations/bulk-resend-unopened", "unopened"]]) {
+  router.get(path, requireAuth, requireRoles("ADMIN", "COUNTRY_ADMIN"), getBulkTestLinkStatus(group));
+  router.post(path, requireAuth, requireRoles("ADMIN", "COUNTRY_ADMIN"), startBulkTestLinkResend(group));
+  router.post(`${path}/stop`, requireAuth, requireRoles("ADMIN", "COUNTRY_ADMIN"), stopBulkTestLinkResend(group));
+}
 
 // Admin/local helper: resend or create a new invitation after eligibility screening.
 router.post(

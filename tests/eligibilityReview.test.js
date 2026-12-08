@@ -178,3 +178,42 @@ test('the continue email escapes names typed by applicants', () => {
   assert.ok(!email.html.includes('<b>X</b>'));
   assert.match(email.text, /selection committee for review/);
 });
+
+test('an application held for a manual check can be continued; the email does not mention an earlier rejection', async () => {
+  reset();
+  addApplicant({
+    id: 'chk1', status: 'PENDING_REVIEW', screeningStatus: 'PENDING_REVIEW', isEligible: false,
+    activeEmailKey: 'kofi@example.test', eligibilityReasonCodes: ['EDUCATION_OTHER_REVIEW'], eligibilityDetails: {},
+    rejectionReasonCode: null, rejectionReason: null, rejectionEmailStatus: null,
+  });
+  const result = await reviewIneligibleApplicant({ applicantId: 'chk1', decision: 'CONTINUE', note: 'HND is equivalent to a diploma', user: ghanaAdmin });
+  const saved = db.applicants.get('chk1');
+  assert.equal(result.status, 'ELIGIBLE_PENDING_SKILLS_TEST');
+  assert.equal(saved.eligibilityDetails.neededCheck, true);
+  assert.equal(db.invitations.length, 1);
+  assert.match(db.emails[0].text, /checked your application\. You are eligible/);
+  assert.doesNotMatch(db.emails[0].text, /ignore the earlier email/);
+});
+
+test('terminating an application held for a manual check closes it and tells the applicant', async () => {
+  reset();
+  addApplicant({
+    id: 'chk2', status: 'PENDING_REVIEW', screeningStatus: 'PENDING_REVIEW', isEligible: false,
+    activeEmailKey: 'kofi@example.test', activePhoneKey: '233200000000', eligibilityReasonCodes: ['MISSING_AGE_INFORMATION'], eligibilityDetails: {},
+    rejectionReasonCode: null, rejectionReason: null, rejectionEmailStatus: null,
+  });
+  const result = await reviewIneligibleApplicant({ applicantId: 'chk2', decision: 'TERMINATE', note: 'ID shows they are 40 years old', user: ghanaAdmin });
+  const saved = db.applicants.get('chk2');
+  assert.equal(result.status, 'INELIGIBLE');
+  assert.equal(saved.status, 'INELIGIBLE');
+  assert.equal(saved.activeEmailKey, null);
+  assert.equal(saved.activePhoneKey, null);
+  assert.equal(saved.eligibilityReviewDecision, 'TERMINATE');
+  assert.equal(result.emailSent, true);
+  assert.doesNotMatch(db.emails[0].text, /manual check/);
+  // A second click does nothing.
+  await assert.rejects(
+    reviewIneligibleApplicant({ applicantId: 'chk2', decision: 'TERMINATE', note: 'Clicked twice by mistake', user: ghanaAdmin }),
+    { statusCode: 409 }
+  );
+});

@@ -4,13 +4,13 @@
  * contact them when applications open. Country admins see only their own country.
  */
 const prisma = require("../config/prisma");
+const { getEmailProblem } = require("../utils/emailCheck");
 const { COUNTRIES } = require("../data/administrativeLocations");
 const { getCountryAvailability, isCountryOpen } = require("../data/countryAvailability");
 const { normalizeEmail, normalizeContactNumber } = require("../utils/normalizers");
 const { getRequestedApplicantCountryFilter } = require("../utils/countryAccess");
 
 const PATHWAYS = ["PHYSICAL_ACADEMY", "VIRTUAL_ACADEMY", "DIGITAL_ENTREPRENEURSHIP"];
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const THANK_YOU =
   "Thank you. We will contact you when applications open in your country.";
 
@@ -42,7 +42,7 @@ async function registerInterest(req, res) {
 
     const errors = {};
     if (!email && !phone) errors.contact = "Enter an email address or a phone number.";
-    if (email && !EMAIL_PATTERN.test(email)) errors.email = "Enter a valid email address, like name@example.com.";
+    if (email && getEmailProblem(email)) errors.email = getEmailProblem(email);
     const phoneDigits = normalizeContactNumber(phone);
     if (phone && (!phoneDigits || phoneDigits.length < 9 || phoneDigits.length > 15)) {
       errors.phone = "Enter a valid phone number, for example 0971234567 or +260971234567.";

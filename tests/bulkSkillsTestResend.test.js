@@ -116,3 +116,37 @@ test('login and configuration errors are recognised as reasons to stop', () => {
   assert.match(bulk.getStopReason('SMTP is not configured. Set SMTP_HOST'), /not set up/);
   assert.equal(bulk.getStopReason('The SMTP server did not accept the recipient address.'), null);
 });
+
+test('the unopened group is sent links that went out and still work but were never opened', async () => {
+  reset();
+  state.applicants = [
+    applicant('unopened'), applicant('opened'), applicant('expired'), applicant('failed'), applicant('never'),
+    applicant('started', { testStarted: true }),
+  ];
+  state.invitations = [
+    { ...invitation('unopened', 'SENT', 20), sentAt: new Date() },
+    { ...invitation('opened', 'OPENED', 20), sentAt: new Date(), openedAt: new Date() },
+    { ...invitation('expired', 'SENT', -1), sentAt: new Date() },
+    invitation('failed', 'EMAIL_FAILED', 70),
+    { ...invitation('started', 'SENT', 20), sentAt: new Date() },
+  ];
+  const unopened = await bulk.findApplicantsAwaitingTestLink({}, Date.now(), 'unopened');
+  assert.deepEqual(unopened.map((a) => a.id), ['unopened']);
+
+  await bulk.startBulkResend({ user: admin, countryFilter: {}, country: null, group: 'unopened' });
+  const job = await waitForJob();
+  assert.equal(job.sent, 1);
+  assert.match(state.emails[0].text, /did not open for you, we are sorry/);
+  assert.doesNotMatch(state.emails[0].text, /this email is late/);
+  // The waiting group's run is a different kind, so it does not show this run.
+  assert.equal((await bulk.getBulkResendStatus({ user: admin, countryFilter: {} })).job, null);
+});
+
+test('an expired link that was emailed before gets the apology, not the "late" line', async () => {
+  reset();
+  state.applicants = [applicant('expired')];
+  state.invitations = [{ ...invitation('expired', 'SENT', -1), sentAt: new Date() }];
+  await bulk.startBulkResend({ user: admin, countryFilter: {}, country: null });
+  await waitForJob();
+  assert.match(state.emails[0].text, /did not open for you, we are sorry/);
+});

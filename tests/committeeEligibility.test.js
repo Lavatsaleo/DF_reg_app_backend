@@ -4,7 +4,9 @@ const { calculateEligibility } = require('../src/controllers/registration.contro
 const {
   responsesToAnswers,
   describeIneligibilityReasons,
+  isAwaitingEligibilityCheck,
 } = require('../src/services/committeeEligibility.service');
+const { isReadyForCommittee } = require('../src/services/committeeAssignment.service');
 
 const APPLIED_ON = new Date('2026-11-11T09:00:00Z');
 
@@ -53,15 +55,49 @@ test('an applicant failing several rules gets every reason, one point each', () 
   assert.ok(reasons.some((reason) => /^Availability:/.test(reason)));
 });
 
-test('manual-check reasons are not listed as reasons for being not eligible', () => {
+test('answers that need a manual check are listed after the reasons, marked "To check"', () => {
   const reasons = describeIneligibilityReasons({
     pathway: 'DIGITAL_ENTREPRENEURSHIP',
     country: 'Kenya',
     status: 'INELIGIBLE',
     eligibilityReasonCodes: ['LOCATION_OUTSIDE_AREA_REVIEW', 'ENTREPRENEURSHIP_AVAILABILITY_REQUIRED'],
-    eligibilityDetails: {},
+    eligibilityDetails: { location: { answer: 'Mombasa', allowed: ['Nairobi', 'Kiambu'] } },
   });
-  assert.deepEqual(reasons, ['Availability: did not confirm they can give about 5 hours a week for at least 3 months.']);
+  assert.deepEqual(reasons, [
+    'Availability: did not confirm they can give about 5 hours a week for at least 3 months.',
+    'To check – location: "Mombasa" is outside the programme area ("Nairobi", "Kiambu").',
+  ]);
+});
+
+test('an application held for a manual check lists what to check', () => {
+  const reasons = describeIneligibilityReasons({
+    pathway: 'PHYSICAL_ACADEMY',
+    country: 'Kenya',
+    status: 'PENDING_REVIEW',
+    screeningStatus: 'PENDING_REVIEW',
+    courseStudied: 'Diploma in IT',
+    eligibilityReasonCodes: ['MISSING_AGE_INFORMATION', 'EDUCATION_OTHER_REVIEW'],
+    eligibilityDetails: { education: { minimumEducation: ["Bachelor's degree"] } },
+  });
+  assert.equal(reasons.length, 2);
+  assert.match(reasons[0], /^To check – age: no usable date or year of birth/);
+  assert.match(reasons[1], /^To check – education: answered "Other" .*\(Diploma in IT\)\. Physical Academy in Kenya requires Bachelor's degree\.$/);
+});
+
+test('only applications still waiting for a manual check count as "needs a check"', () => {
+  const base = { status: 'PENDING_REVIEW', screeningStatus: 'PENDING_REVIEW', eligibilityReviewDecision: null };
+  assert.equal(isAwaitingEligibilityCheck(base), true);
+  assert.equal(isAwaitingEligibilityCheck({ ...base, eligibilityReviewDecision: 'CONTINUE' }), false);
+  assert.equal(isAwaitingEligibilityCheck({ ...base, screeningStatus: 'ELIGIBLE' }), false);
+  assert.equal(isAwaitingEligibilityCheck({ ...base, status: 'ELIGIBLE_PENDING_SKILLS_TEST' }), false);
+});
+
+test('eligible Digital Entrepreneurship applicants are ready for a reviewer without a test', () => {
+  assert.equal(isReadyForCommittee({ status: 'PENDING_REVIEW', pathway: 'DIGITAL_ENTREPRENEURSHIP', screeningStatus: 'ELIGIBLE' }), true);
+  assert.equal(isReadyForCommittee({ status: 'PENDING_REVIEW', pathway: 'DIGITAL_ENTREPRENEURSHIP', screeningStatus: 'PENDING_REVIEW', eligibilityReviewDecision: 'CONTINUE' }), true);
+  assert.equal(isReadyForCommittee({ status: 'PENDING_REVIEW', pathway: 'DIGITAL_ENTREPRENEURSHIP', screeningStatus: 'PENDING_REVIEW' }), false);
+  assert.equal(isReadyForCommittee({ status: 'PENDING_REVIEW', pathway: 'PHYSICAL_ACADEMY', screeningStatus: 'ELIGIBLE' }), false);
+  assert.equal(isReadyForCommittee({ status: 'SKILLS_TEST_COMPLETED_PENDING_REVIEW', pathway: 'PHYSICAL_ACADEMY' }), true);
 });
 
 test('Digital Entrepreneurship answer rules name the question and the answer given', () => {
