@@ -1,6 +1,7 @@
 const { COUNTRIES, LOCATION_HIERARCHY } = require('../data/administrativeLocations');
 const AGE_BANDS = ['Under 18', '18–24', '25–29', '30–35', '36–45', '46+', 'Not recorded'];
 const PATHWAYS = ['PHYSICAL_ACADEMY', 'VIRTUAL_ACADEMY', 'DIGITAL_ENTREPRENEURSHIP'];
+const ACADEMY_PATHWAYS = ['PHYSICAL_ACADEMY', 'VIRTUAL_ACADEMY'];
 // "Not stated": the applicant chose "Prefer not to say", or no answer was recorded.
 const SEXES = ['Female', 'Male', 'Not stated'];
 const SHORTLISTED_STATUSES = ['APPROVED_FOR_ENROLLMENT', 'ENROLLED_IN_DHIS2_PROGRAM'];
@@ -103,7 +104,7 @@ function summarizeApplications(rows, filters) {
   const sources = counter(SOURCES.map(([name]) => name));
   const withDisability = counter(['Applicants with a disability']);
   const funnel = counter(['Applied', 'Initially eligible', 'ICT test completed', 'Shortlisted / enrolled']);
-  const monthly = new Map(), regions = new Map();
+  const monthly = new Map(), regions = new Map(), courses = new Map();
   let eligible = 0, tested = 0, scoreSum = 0, shortlisted = 0;
   for (const row of selected) {
     const sex = sexName(row.sex), country = row.country || 'Not recorded';
@@ -111,6 +112,11 @@ function summarizeApplications(rows, filters) {
     tally(ages, ageBand(row.ageAtApplication), sex);
     tally(countries, country, sex);
     tally(pathways, row.pathway || 'UNKNOWN', sex);
+    // Academies only: the course and training centre chosen. Earlier applications have none recorded.
+    if (ACADEMY_PATHWAYS.includes(row.pathway)) {
+      const choice = String(row.preferredCourse || '').trim();
+      tally(courses, choice ? `${row.country || ''}|${choice}` : `${row.country || ''}|`, sex, { country: row.country || 'Not recorded', pathway: row.pathway, course: choice || 'Course not recorded' });
+    }
     tally(monthly, monthKey(row.createdAt), sex);
     const region = regionName(row);
     tally(regions, `${country}|${region}`, sex, { country, region, withDisability: 0, eligible: 0, shortlisted: 0, byPathway: Object.fromEntries(PATHWAYS.map(name => [name, 0])), byMonth: {} });
@@ -150,6 +156,7 @@ function summarizeApplications(rows, filters) {
     disability: { ...pairs(withDisability)[0], types: pairs(disabilities).filter(t => t.count > 0 || t.name !== 'Type not recorded').sort((a, b) => b.count - a.count) },
     sources: pairs(sources).filter(source => source.count > 0 || source.name !== 'Not recorded').sort((a, b) => b.count - a.count),
     monthly: pairs(monthly).sort((a, b) => a.name.localeCompare(b.name)),
+    courses: [...courses.values()].map(({ course, ...entry }) => ({ ...entry, name: course })).sort((a, b) => a.country.localeCompare(b.country) || b.count - a.count || a.name.localeCompare(b.name)),
     regions: [...regions.values()].map(({ region, ...entry }) => ({ ...entry, name: region })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)),
   };
 }

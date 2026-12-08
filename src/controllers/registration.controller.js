@@ -29,6 +29,8 @@ const { sendApplicationOutcome } = require("../services/applicationOutcome.servi
 const { createDraftToken, hashDraftToken, draftTokenMatches } = require("../utils/draftAccess");
 const { COUNTRY_DIAL_CODES } = require("../data/administrativeLocations");
 const { normalizeContactNumber, normalizeEmail } = require("../utils/normalizers");
+const { isCountryOpen, buildClosedCountryMessage } = require("../data/countryAvailability");
+const { cleanCourseChoice } = require("../utils/courseChoice");
 const { createBasicSkillsTestInvitation, sendBasicSkillsTestInvitation } = require("../services/basicSkillsTestInvitation.service");
 const { issueVerificationCode, verifyCode } = require("../services/verificationCode.service");
 const { assignApplicantToLeastLoadedMember } = require("../services/committeeAssignment.service");
@@ -861,6 +863,11 @@ function answerToNumber(value) {
   return Number.isFinite(numberValue) ? numberValue : null;
 }
 
+// The course and training centre chosen on the country page (academies only).
+function getPreferredCourse(responses = [], pathway) {
+  return cleanCourseChoice(getAnswerValue(responses, "PREFERRED_COURSE"), pathway);
+}
+
 function hasPreviousSightsaversTraining(responses = []) {
   return toBoolean(getAnswerValue(responses, "PREVIOUS_SIGHTSAVERS_TRAINING"));
 }
@@ -1239,6 +1246,9 @@ async function saveRegistrationDraft(req, res) {
 
     const boundedText = (value, max) => (typeof value === "string" ? value.trim().slice(0, max) : null) || null;
     const country = boundedText(answers.COUNTRY || req.body.country, 60);
+    if (!isCountryOpen(country)) {
+      throw draftError(403, "COUNTRY_NOT_OPEN", buildClosedCountryMessage(country));
+    }
     const contactNumber = answers.CONTACT_NUMBER
       ? normalizePhoneNumberForCountry(boundedText(String(answers.CONTACT_NUMBER), 30), country)
       : boundedText(req.body.contactNumber, 30);
@@ -1445,6 +1455,17 @@ async function submitRegistration(req, res) {
     }
 
     const pathway = normalizePathway(req.body.pathway);
+
+    // Applications for some countries have not opened yet (e.g. Zambia until early 2027).
+    const submittedCountry = getAnswerValue(parsedResponses, "COUNTRY");
+    if (!isCountryOpen(submittedCountry)) {
+      return res.status(403).json({
+        success: false,
+        reasonCode: "COUNTRY_NOT_OPEN",
+        message: buildClosedCountryMessage(submittedCountry),
+      });
+    }
+
     const pathwayQuestions = getApplicationQuestionsForPathway(pathway);
 
     const missingRequiredQuestions = validateRequiredQuestions(parsedResponses, pathwayQuestions);
@@ -1571,6 +1592,7 @@ async function submitRegistration(req, res) {
 
           educationLevel: getAnswerValue(parsedResponses, "EDUCATION_LEVEL"),
           courseStudied: getAnswerValue(parsedResponses, "COURSE_STUDIED"),
+          preferredCourse: getPreferredCourse(parsedResponses, pathway),
           currentEducationStatus: getAnswerValue(
             parsedResponses,
             "CURRENT_EDUCATION_STATUS"

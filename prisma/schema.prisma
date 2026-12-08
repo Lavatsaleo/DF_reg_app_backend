@@ -193,6 +193,12 @@ model Applicant {
   */
   educationLevel                 String?
   courseStudied                  String?
+  /*
+    The Digital Futures course and training centre chosen with the "Apply for …" buttons
+    (academies only), e.g. "Software Development – Digital Bridge Institute (Lagos campus, Cappa-Oshodi)".
+    Copied from the PREFERRED_COURSE answer so reports can group and filter by it.
+  */
+  preferredCourse                String?  @db.VarChar(300)
   currentEducationStatus         String?
   previousSightsaversTraining    Boolean?
 
@@ -314,6 +320,7 @@ model Applicant {
   @@index([screeningStatus])
   @@index([screenedAt])
   @@index([eligibilityReviewDecision])
+  @@index([preferredCourse])
   @@index([duplicateCheckStatus])
   @@index([possibleDuplicateOfApplicantId])
   @@index([dhis2TrackedEntityId])
@@ -862,6 +869,8 @@ model RegistrationDraft {
 
   status               String  @default("INCOMPLETE")
   lastSavedAt          DateTime @default(now())
+  // When the "finish your application" reminder was last emailed.
+  reminderSentAt       DateTime?
   submittedApplicantId String?
 
   createdAt DateTime @default(now())
@@ -936,4 +945,27 @@ model ApiAccessKey {
 
   @@index([revokedAt])
   @@index([expiresAt])
+}
+
+/*
+  People who want to be told when applications open in their country (e.g. Zambia before early 2027).
+  At least one of email or phone is given. notifiedAt is set once they have been told.
+*/
+model ApplicationInterest {
+  id              String    @id @default(uuid())
+  country         String
+  pathway         String?
+  fullName        String?
+  email           String?
+  phone           String?
+  normalizedEmail String?
+  normalizedPhone String?
+  consentToContact Boolean  @default(true)
+  notifiedAt      DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@unique([country, normalizedEmail])
+  @@unique([country, normalizedPhone])
+  @@index([country, createdAt])
 }

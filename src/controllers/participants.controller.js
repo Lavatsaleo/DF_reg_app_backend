@@ -97,6 +97,11 @@ function buildDirectoryWhere(user, query) {
   const pathway = String(query.pathway || "").toUpperCase();
   if (PATHWAYS.includes(pathway)) and.push({ pathway });
 
+  // The course and training centre chosen ("none" = applications with no course recorded).
+  const course = String(query.course || "").trim().slice(0, 300);
+  if (course === "none") and.push({ preferredCourse: null });
+  else if (course) and.push({ preferredCourse: course });
+
   if (["Female", "Male", "Prefer not to say"].includes(query.sex)) and.push({ sex: query.sex });
   if (query.disability === "yes") and.push({ hasDisability: true });
   if (query.disability === "no") and.push({ hasDisability: false });
@@ -132,7 +137,10 @@ async function listParticipants(req, res) {
     const stage = STAGES.find((item) => item.key === req.query.stage);
     const where = stage ? { AND: [...baseWhere.AND, { status: { in: stage.statuses } }] } : baseWhere;
 
-    const [total, statusCounts, records] = await Promise.all([
+    // Courses chosen in this country, for the course filter (without the course filter itself applied).
+    const courseScope = buildDirectoryWhere(req.user, { ...req.query, course: "" });
+
+    const [total, statusCounts, records, courseCounts] = await Promise.all([
       prisma.applicant.count({ where }),
       prisma.applicant.groupBy({ by: ["status"], where: baseWhere, _count: { _all: true } }),
       prisma.applicant.findMany({
@@ -145,10 +153,15 @@ async function listParticipants(req, res) {
           firstName: true, lastName: true, email: true, contactNumber: true,
           country: true, county: true, state: true, region: true, district: true,
           sex: true, ageAtApplication: true, approximateAge: true, hasDisability: true,
-          pathway: true, status: true, createdAt: true, updatedAt: true,
+          pathway: true, preferredCourse: true, status: true, createdAt: true, updatedAt: true,
           skillsTestAttempts: { orderBy: { attemptNumber: "desc" }, take: 1, select: { percentage: true, passed: true, status: true } },
           committeeReviews: { orderBy: { reviewedAt: "desc" }, take: 1, select: { decision: true } },
         },
+      }),
+      prisma.applicant.groupBy({
+        by: ["preferredCourse"],
+        where: { AND: [...courseScope.AND, { preferredCourse: { not: null } }] },
+        _count: { _all: true },
       }),
     ]);
 
@@ -169,6 +182,9 @@ async function listParticipants(req, res) {
       stages: STAGES.map(({ key, label }) => ({ key, label, count: stageCounts[key] })),
       allCount,
       country: isSuperAdmin(req.user) ? null : req.user.country,
+      courses: courseCounts
+        .map((row) => ({ value: row.preferredCourse, count: row._count._all }))
+        .sort((a, b) => a.value.localeCompare(b.value)),
       participants: records.map((record) => {
         const identityVisible = canSeeIdentity(req.user, record);
         return {
@@ -185,6 +201,7 @@ async function listParticipants(req, res) {
         age: ageOf(record),
         hasDisability: record.hasDisability,
         pathway: record.pathway,
+        preferredCourse: record.preferredCourse,
         status: record.status,
         stage: STAGE_BY_STATUS[record.status] || "review",
         skillsTest: record.skillsTestAttempts[0] || null,
@@ -435,6 +452,7 @@ async function getParticipantProfile(req, res) {
         nextOfKinPhone: hide(applicant.nextOfKinPhone),
         nextOfKinRelationship: hide(applicant.nextOfKinRelationship),
         pathway: applicant.pathway,
+        preferredCourse: applicant.preferredCourse,
         registrationMode: applicant.registrationMode,
         status: applicant.status,
         stage: STAGE_BY_STATUS[applicant.status] || "review",

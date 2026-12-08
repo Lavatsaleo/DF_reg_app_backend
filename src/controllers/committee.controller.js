@@ -15,6 +15,7 @@ const {
   normalizeAssignmentStatus,
 } = require("../services/committeeAssignment.service");
 const { normalizeEmail, normalizeContactNumber } = require("../utils/normalizers");
+const { parseCourseChoice } = require("../utils/courseChoice");
 const { QUESTION_SETS } = require("../data/applicationFormQuestions");
 const {
   describeIneligibilityReasons,
@@ -208,6 +209,7 @@ function summarizeApplicant(applicant, user = null, options = {}) {
       participantCode: applicant.participantCode,
       applicationReference: applicant.applicationReference,
       pathway: applicant.pathway,
+      preferredCourse: applicant.preferredCourse || null,
       country: applicant.country,
       ageAtApplication: applicant.ageAtApplication,
       educationLevel: applicant.educationLevel,
@@ -234,6 +236,7 @@ function summarizeApplicant(applicant, user = null, options = {}) {
     participantCode: applicant.participantCode,
     applicationReference: applicant.applicationReference,
     pathway: applicant.pathway,
+    preferredCourse: applicant.preferredCourse || null,
     country: applicant.country,
     county: applicant.county,
     subCounty: applicant.subCounty,
@@ -353,6 +356,9 @@ function summarizeSelectedParticipantReportRow(applicant, user) {
     firstAdminLevel,
     districtLevel,
     pathway: applicant.pathway,
+    // The course and training centre chosen, for the selection committee and the training institutes.
+    preferredCourse: applicant.preferredCourse || null,
+    training: parseCourseChoice(applicant.preferredCourse),
     ageAtApplication: applicant.ageAtApplication,
     sex: applicant.sex,
     educationLevel: applicant.educationLevel,

@@ -110,6 +110,8 @@ const rateLimits = {
   draftSave: createRateLimiter({ name: "draft-save", windowMs: 15 * MINUTE, max: 300 }),
   applicationSubmit: createRateLimiter({ name: "application-submit", windowMs: 60 * MINUTE, max: 10 }),
   contactRequest: createRateLimiter({ name: "contact-request", windowMs: 60 * MINUTE, max: 10 }),
+  // "Tell me when applications open": one IP may be a training centre or cybercafe used by many people.
+  interestSignup: createRateLimiter({ name: "interest-signup", windowMs: 60 * MINUTE, max: 30 }),
   // Private invitation links: generous enough for autosave, low enough to stop token guessing at scale.
   invitation: createRateLimiter({ name: "invitation", windowMs: 15 * MINUTE, max: 600 }),
   // The timed skills test saves each answer as it is given. Counted per test link, so candidates

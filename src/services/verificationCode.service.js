@@ -6,6 +6,9 @@
   - 5 wrong guesses lock the code; a new one must be requested.
   - A new code can be requested after 60 seconds, at most 5 per hour and 10 per day per application,
     so at most 50 guesses a day can be made against one application.
+  - Codes that could not be sent (for example while email was down) do not count towards the hourly
+    and daily limits, so nobody is locked out because of our email problem. They still count for
+    the 60-second wait.
   - Each guess is counted before it is checked, so guesses sent in parallel can't get round the limit.
 */
 const crypto = require("crypto");
@@ -51,14 +54,15 @@ async function issueVerificationCode({ purpose, subjectType, subjectId, email, p
   const recent = await prisma.verificationCode.findMany({
     where: { purpose, subjectType, subjectId, createdAt: { gte: new Date(now - DAY_MS) } },
     orderBy: { createdAt: "desc" },
-    select: { createdAt: true },
+    select: { createdAt: true, channels: true },
   });
 
   if (recent[0] && now - new Date(recent[0].createdAt).getTime() < RESEND_COOLDOWN_MS) {
     return { issued: false, reason: "cooldown" };
   }
-  const lastHour = recent.filter((item) => now - new Date(item.createdAt).getTime() < 60 * 60 * 1000);
-  if (lastHour.length >= MAX_CODES_PER_HOUR || recent.length >= MAX_CODES_PER_DAY) {
+  const delivered = recent.filter((item) => item.channels !== "NONE");
+  const lastHour = delivered.filter((item) => now - new Date(item.createdAt).getTime() < 60 * 60 * 1000);
+  if (lastHour.length >= MAX_CODES_PER_HOUR || delivered.length >= MAX_CODES_PER_DAY) {
     return { issued: false, reason: "hourly_limit" };
   }
 

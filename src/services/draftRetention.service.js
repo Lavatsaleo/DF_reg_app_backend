@@ -35,4 +35,4 @@ function scheduleDraftRetention() {
   setInterval(run, DAY_MS).unref();
 }
 
-module.exports = { expireOldDrafts, scheduleDraftRetention };
+module.exports = { expireOldDrafts, scheduleDraftRetention, retentionDays };

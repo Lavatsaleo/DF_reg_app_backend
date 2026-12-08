@@ -15,12 +15,25 @@ const {
   verifyApplicationAccessCode,
 } = require("../controllers/registration.controller");
 
+const {
+  getCountryAvailabilityHandler,
+  registerInterest,
+  listInterest,
+} = require("../controllers/applicationInterest.controller");
+
+const { getReminderStatus, startReminders, stopReminders } = require("../controllers/draftReminder.controller");
+
 const router = express.Router();
 
 router.get("/form/questions", getRegistrationFormQuestions);
 
 router.post("/drafts", rateLimits.draftSave, saveRegistrationDraft);
 router.post("/drafts/discard", rateLimits.draftSave, discardRegistrationDraft);
+
+// "Finish your application" reminder emails to people with an unfinished application (staff only).
+router.get("/drafts/reminders", requireAuth, requireRoles("ADMIN", "COUNTRY_ADMIN"), getReminderStatus);
+router.post("/drafts/reminders", requireAuth, requireRoles("ADMIN", "COUNTRY_ADMIN"), startReminders);
+router.post("/drafts/reminders/stop", requireAuth, requireRoles("ADMIN", "COUNTRY_ADMIN"), stopReminders);
 
 router.post(
   "/",
@@ -37,6 +50,11 @@ router.get("/", requireAuth, requireRoles("ADMIN"), getApplicants);
 // Must come before /:id so Express does not treat "status" as an applicant id.
 router.post("/status/request-code", rateLimits.verificationCodeRequest, requestApplicationAccessCode);
 router.post("/status/verify", rateLimits.verificationCodeVerify, verifyApplicationAccessCode);
+
+// Countries not open for applications yet, and the "tell me when applications open" list.
+router.get("/country-availability", getCountryAvailabilityHandler);
+router.post("/interest", rateLimits.interestSignup, registerInterest);
+router.get("/interest", requireAuth, requireRoles("ADMIN", "COUNTRY_ADMIN"), listInterest);
 
 router.get("/:id", requireAuth, requireRoles("ADMIN"), getApplicantById);
 

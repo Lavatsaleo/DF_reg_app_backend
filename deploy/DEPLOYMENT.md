@@ -72,7 +72,8 @@ Every setting is listed and explained in [`.env.example`](.env.example). The ess
 | `MINIO_ENDPOINT`, `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, `MINIO_BUCKET` | yes | MinIO address (`http://minio:9000` in the compose file), credentials and the private bucket for applicant documents. The API creates the bucket on first start. |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_FROM_EMAIL` | yes | Invitations, one-time codes, password resets and rejection reasons are all sent by email. STARTTLS is enforced on port 587. |
 | `SMTP_AUTH_TYPE`, `SMTP_OAUTH_TENANT_ID`, `SMTP_OAUTH_CLIENT_ID`, `SMTP_OAUTH_CLIENT_SECRET` | for Microsoft 365 | Set `SMTP_AUTH_TYPE=oauth2` to sign in with an Entra ID app (client credentials) instead of `SMTP_PASS`. |
-| `BULK_EMAIL_BATCH_SIZE`, `BULK_EMAIL_DELAY_MS` | no | "Send test links to everyone waiting": emails per run (default 100) and pause between emails (default 2000 ms). Keep runs small on Gmail (about 500 recipients a day). |
+| `BULK_EMAIL_BATCH_SIZE`, `BULK_EMAIL_DELAY_MS` | no | "Send test links to everyone waiting" and "Remind people to finish their application": emails per run (default 100) and pause between emails (default 2000 ms). Keep runs small on Gmail (about 500 recipients a day). |
+| `APPLICATIONS_CLOSED_COUNTRIES` | no | Countries not yet open for applications, comma separated (default `Zambia`). Applicants who choose one see when it opens and can leave an email or phone number. Set to `none` when every country is open, then run `docker compose up -d`. |
 | `NODE_ENV` | set by the image | `production`. |
 | `RUN_MIGRATIONS` | no (default `true`) | Applies database migrations on start. With more than one API replica, set `false` and run migrations once per release (below). |
 | `TRUST_PROXY` | no | Leave empty when the proxies in front are on private addresses. If the HTTPS proxy has a public address, set the number of proxies in front of the API. |
