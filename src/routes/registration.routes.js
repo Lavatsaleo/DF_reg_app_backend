@@ -21,7 +21,7 @@ const {
   listInterest,
 } = require("../controllers/applicationInterest.controller");
 
-const { getReminderStatus, startReminders, stopReminders } = require("../controllers/draftReminder.controller");
+const { getReminderStatus, startReminders, stopReminders, listIncomplete, remindOne } = require("../controllers/draftReminder.controller");
 
 const router = express.Router();
 
@@ -34,6 +34,8 @@ router.post("/drafts/discard", rateLimits.draftSave, discardRegistrationDraft);
 router.get("/drafts/reminders", requireAuth, requireRoles("ADMIN", "COUNTRY_ADMIN"), getReminderStatus);
 router.post("/drafts/reminders", requireAuth, requireRoles("ADMIN", "COUNTRY_ADMIN"), startReminders);
 router.post("/drafts/reminders/stop", requireAuth, requireRoles("ADMIN", "COUNTRY_ADMIN"), stopReminders);
+router.get("/drafts/incomplete", requireAuth, requireRoles("ADMIN", "COUNTRY_ADMIN"), listIncomplete);
+router.post("/drafts/:draftReference/remind", requireAuth, requireRoles("ADMIN", "COUNTRY_ADMIN"), remindOne);
 
 router.post(
   "/",

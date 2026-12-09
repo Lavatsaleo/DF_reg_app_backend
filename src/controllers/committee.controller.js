@@ -1317,6 +1317,23 @@ async function listIneligibleApplicants(req, res) {
     });
     const reasonsById = await describeReasonsForList(applicants);
 
+    // What applicants who chose education "Other" wrote, so staff can judge it without opening the profile.
+    const educationOtherRows = applicants.length
+      ? await prisma.registrationResponse.findMany({
+          where: {
+            applicantId: { in: applicants.map((applicant) => applicant.id) },
+            questionCode: "EDUCATION_LEVEL_OTHER",
+            OR: [{ formContext: "APPLICATION" }, { formContext: null }],
+          },
+          select: { applicantId: true, valueText: true },
+        })
+      : [];
+    const educationOtherById = new Map(
+      educationOtherRows
+        .filter((row) => String(row.valueText || "").trim())
+        .map((row) => [row.applicantId, String(row.valueText).trim().slice(0, 500)])
+    );
+
     return res.json({
       success: true,
       applicants: applicants.map((applicant) => {
@@ -1333,6 +1350,9 @@ async function listIneligibleApplicants(req, res) {
         return {
           ...summarizeApplicant(applicant, req.user),
           reasons: reasonsById.get(applicant.id) || describeIneligibilityReasons(applicant),
+          educationOther: applicant.educationLevel === "Other" || educationOtherById.has(applicant.id)
+            ? educationOtherById.get(applicant.id) || ""
+            : null,
           needsCheck,
           source,
           sourceLabel,

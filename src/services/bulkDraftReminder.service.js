@@ -34,61 +34,117 @@ function draftCountry(draft) {
   return typeof value === "string" ? value.trim() : "";
 }
 
+// Where an unfinished application stands for reminders. Only "ready" ones are in a bulk run.
+const REMINDER_STATES = {
+  ready: "Will get the next reminder",
+  "no-email": "No email address",
+  "country-closed": "Country not open yet",
+  "already-applied": "Already applied another way",
+  "saved-recently": "Saved in the last few hours",
+  "reminded-recently": "Reminded in the last 7 days",
+};
+
+function reminderState(draft, now = Date.now()) {
+  if (!String(draft.email || "").trim() || !draft.normalizedEmail) return "no-email";
+  if (!isCountryOpen(draftCountry(draft))) return "country-closed";
+  if (draft.alreadyApplied) return "already-applied";
+  if (new Date(draft.lastSavedAt).getTime() >= now - RECENTLY_SAVED_HOURS * HOUR_MS) return "saved-recently";
+  if (draft.reminderSentAt && new Date(draft.reminderSentAt).getTime() >= now - REMIND_AGAIN_DAYS * DAY_MS) return "reminded-recently";
+  return "ready";
+}
+
 /*
- * Unfinished applications in scope that should get a reminder.
+ * Every unfinished application in scope, each marked alreadyApplied when the person has submitted an
+ * application another way (same email, phone or ID number on an active application).
  * country: limit to one country (null = every country, super admins only).
  */
-async function findDraftsAwaitingReminder(country = null, { id, now = Date.now() } = {}) {
+async function loadIncompleteDrafts(country = null, { id, draftReference } = {}) {
   const drafts = await prisma.registrationDraft.findMany({
     where: {
       ...(id ? { id } : {}),
+      ...(draftReference ? { draftReference } : {}),
       status: "INCOMPLETE",
-      email: { not: null },
-      normalizedEmail: { not: null },
-      lastSavedAt: { lt: new Date(now - RECENTLY_SAVED_HOURS * HOUR_MS) },
-      OR: [{ reminderSentAt: null }, { reminderSentAt: { lt: new Date(now - REMIND_AGAIN_DAYS * DAY_MS) } }],
     },
     select: {
       id: true,
       draftReference: true,
       pathway: true,
       email: true,
+      contactNumber: true,
       normalizedEmail: true,
       normalizedContactNumber: true,
       normalizedNationalId: true,
       answers: true,
+      completionPercent: true,
       lastSavedAt: true,
+      reminderSentAt: true,
+      createdAt: true,
     },
     orderBy: { lastSavedAt: "asc" },
   });
 
-  const inScope = drafts.filter((draft) => {
-    const draftCountryName = draftCountry(draft);
-    if (!isCountryOpen(draftCountryName)) return false;
-    if (country && draftCountryName.toLowerCase() !== String(country).toLowerCase()) return false;
-    return Boolean(String(draft.email || "").trim());
-  });
+  const inScope = drafts.filter((draft) =>
+    !country || draftCountry(draft).toLowerCase() === String(country).toLowerCase()
+  );
   if (!inScope.length) return [];
 
-  // Leave out anyone who has already submitted an application (on another device or pathway).
   const emails = inScope.map((draft) => draft.normalizedEmail).filter(Boolean);
   const phones = inScope.map((draft) => draft.normalizedContactNumber).filter(Boolean);
   const ids = inScope.map((draft) => draft.normalizedNationalId).filter(Boolean);
-  const active = await prisma.applicant.findMany({
-    where: {
-      OR: [
-        ...(emails.length ? [{ activeEmailKey: { in: emails } }] : []),
-        ...(phones.length ? [{ activePhoneKey: { in: phones } }] : []),
-        ...(ids.length ? [{ activeNationalIdKey: { in: ids } }] : []),
-      ],
-    },
-    select: { activeEmailKey: true, activePhoneKey: true, activeNationalIdKey: true },
-  });
+  const conditions = [
+    ...(emails.length ? [{ activeEmailKey: { in: emails } }] : []),
+    ...(phones.length ? [{ activePhoneKey: { in: phones } }] : []),
+    ...(ids.length ? [{ activeNationalIdKey: { in: ids } }] : []),
+  ];
+  const active = conditions.length
+    ? await prisma.applicant.findMany({
+        where: { OR: conditions },
+        select: { activeEmailKey: true, activePhoneKey: true, activeNationalIdKey: true },
+      })
+    : [];
   const taken = new Set(active.flatMap((row) => [row.activeEmailKey, row.activePhoneKey, row.activeNationalIdKey]).filter(Boolean));
 
-  return inScope.filter((draft) =>
-    ![draft.normalizedEmail, draft.normalizedContactNumber, draft.normalizedNationalId].some((key) => key && taken.has(key))
-  );
+  return inScope.map((draft) => ({
+    ...draft,
+    alreadyApplied: [draft.normalizedEmail, draft.normalizedContactNumber, draft.normalizedNationalId].some((key) => key && taken.has(key)),
+  }));
+}
+
+// Unfinished applications in scope that should get the next bulk reminder.
+async function findDraftsAwaitingReminder(country = null, { id, now = Date.now() } = {}) {
+  const drafts = await loadIncompleteDrafts(country, { id });
+  return drafts.filter((draft) => reminderState(draft, now) === "ready");
+}
+
+const LIST_LIMIT = 2000;
+
+// The unfinished applications staff see in the list, newest saved first, with where each stands.
+async function listIncompleteApplications(country = null, { now = Date.now() } = {}) {
+  const drafts = await loadIncompleteDrafts(country);
+  const rows = drafts
+    .map((draft) => {
+      const answers = draft.answers && typeof draft.answers === "object" ? draft.answers : {};
+      const state = reminderState(draft, now);
+      return {
+        draftReference: draft.draftReference,
+        firstName: String(answers.FIRST_NAME || "").trim().slice(0, 80),
+        lastName: String(answers.LAST_NAME || "").trim().slice(0, 80),
+        email: draft.email || "",
+        contactNumber: draft.contactNumber || String(answers.CONTACT_NUMBER || "").trim(),
+        country: draftCountry(draft),
+        pathway: draft.pathway,
+        completionPercent: draft.completionPercent || 0,
+        startedAt: draft.createdAt,
+        lastSavedAt: draft.lastSavedAt,
+        reminderSentAt: draft.reminderSentAt,
+        reminderState: state,
+        reminderStateLabel: REMINDER_STATES[state],
+        // Staff may send one now unless there is nowhere to send it or nothing left to finish.
+        canRemind: !["no-email", "already-applied", "country-closed"].includes(state),
+      };
+    })
+    .sort((a, b) => new Date(b.lastSavedAt) - new Date(a.lastSavedAt));
+  return { total: rows.length, limit: LIST_LIMIT, rows: rows.slice(0, LIST_LIMIT) };
 }
 
 function formatDate(date) {
@@ -186,12 +242,38 @@ async function getDraftReminderStatus({ user, country }) {
   };
 }
 
+/*
+ * Staff send one reminder now, for example after speaking to the person. This skips the "saved in the
+ * last few hours" and "reminded in the last 7 days" waits, but not the other checks.
+ * country: the staff member's country scope (null = every country).
+ */
+async function sendReminderNow({ draftReference, country = null }) {
+  if (!isSmtpConfigured()) {
+    throw bulkJob.jobError(503, "Email is not set up on the server yet (SMTP settings are missing), so no reminder can be sent.");
+  }
+  const [draft] = await loadIncompleteDrafts(country, { draftReference: String(draftReference || "").trim() });
+  if (!draft) throw bulkJob.jobError(404, "No unfinished application was found with that reference.");
+  const state = reminderState(draft);
+  if (state === "no-email") throw bulkJob.jobError(409, "This application has no email address, so a reminder cannot be sent. Call the person instead.");
+  if (state === "already-applied") throw bulkJob.jobError(409, "This person has already submitted an application, so no reminder is needed.");
+  if (state === "country-closed") throw bulkJob.jobError(409, "Applications are not open in this country yet, so the person cannot finish the application.");
+
+  const result = await sendEmail({ to: draft.email, ...buildReminderEmail(draft) });
+  if (result?.sent) {
+    await prisma.registrationDraft.update({ where: { id: draft.id }, data: { reminderSentAt: new Date() } });
+  }
+  return { sent: Boolean(result?.sent), reason: result?.sent ? null : result?.reason || "The email could not be sent.", email: draft.email };
+}
+
 function stopDraftReminders({ user }) {
   return bulkJob.stopJob(user, KIND);
 }
 
 module.exports = {
+  REMINDER_STATES,
   findDraftsAwaitingReminder,
+  listIncompleteApplications,
+  sendReminderNow,
   buildReminderEmail,
   startDraftReminders,
   getDraftReminderStatus,

@@ -6,6 +6,8 @@ const {
   startDraftReminders,
   getDraftReminderStatus,
   stopDraftReminders,
+  listIncompleteApplications,
+  sendReminderNow,
 } = require("../services/bulkDraftReminder.service");
 const { isSuperAdmin, getRequestedCountry, getUserCountry } = require("../utils/countryAccess");
 
@@ -52,4 +54,33 @@ function stopReminders(req, res) {
   }
 }
 
-module.exports = { getReminderStatus, startReminders, stopReminders };
+// The list of unfinished applications, with contact details so staff can follow up.
+async function listIncomplete(req, res) {
+  try {
+    res.set("Cache-Control", "no-store");
+    const { country } = getReminderCountry(req);
+    return res.json({ success: true, ...(await listIncompleteApplications(country)) });
+  } catch (error) {
+    return sendError(res, error, "Unable to load the unfinished applications.");
+  }
+}
+
+// Sends one person the "finish your application" email now.
+async function remindOne(req, res) {
+  try {
+    // Country admins only reach their own country; super admins any.
+    const country = isSuperAdmin(req.user) ? null : getReminderCountry(req).country;
+    const result = await sendReminderNow({ draftReference: req.params.draftReference, country });
+    console.info("[draft-reminders] single reminder", { draftReference: req.params.draftReference, by: req.user?.id, sent: result.sent });
+    return res.status(result.sent ? 200 : 502).json({
+      success: result.sent,
+      message: result.sent
+        ? `The link to finish the application was emailed to ${result.email}.`
+        : `The email to ${result.email} could not be sent. ${result.reason}`,
+    });
+  } catch (error) {
+    return sendError(res, error, "Unable to send the reminder.");
+  }
+}
+
+module.exports = { getReminderStatus, startReminders, stopReminders, listIncomplete, remindOne };

@@ -14,8 +14,8 @@ const fakePrisma = {
   },
   registrationDraft: {
     findMany: async ({ where }) => state.drafts.filter((draft) => (!where.id || draft.id === where.id)
-      && draft.status === 'INCOMPLETE' && draft.email && draft.lastSavedAt < where.lastSavedAt.lt
-      && (!draft.reminderSentAt || draft.reminderSentAt < where.OR[1].reminderSentAt.lt)),
+      && (!where.draftReference || draft.draftReference === where.draftReference)
+      && draft.status === 'INCOMPLETE'),
     update: async ({ where, data }) => { state.draftUpdates.push({ id: where.id, ...data }); return Object.assign(state.drafts.find((d) => d.id === where.id), data); },
   },
   verificationCode: {
@@ -189,6 +189,41 @@ test('a reminder run sends, records the date, and shares one runner with test li
   assert.equal(status.job.sent, 2);
   // The test-link card does not show this run as its own.
   assert.equal(bulkJob.getJobStatus({ role: 'ADMIN' }, 'skills-test-links').job, null);
+});
+
+test('staff see every unfinished application with where it stands, and can send one reminder now', async () => {
+  state.emails = []; state.draftUpdates = [];
+  state.drafts = [
+    draft('ready'),
+    draft('recent', { lastSavedAt: new Date(Date.now() - HOUR) }),
+    draft('reminded', { reminderSentAt: new Date(Date.now() - 2 * 24 * HOUR) }),
+    draft('applied'),
+    draft('noemail', { email: null, normalizedEmail: null }),
+    draft('zm', { answers: { COUNTRY: 'Zambia' } }),
+    draft('gh', { answers: { COUNTRY: 'Ghana' } }),
+  ];
+  state.applicants = [{ activeEmailKey: 'applied@example.test', activePhoneKey: null, activeNationalIdKey: null }];
+
+  const list = await reminders.listIncompleteApplications('Kenya');
+  const byRef = Object.fromEntries(list.rows.map((row) => [row.draftReference, row]));
+  assert.equal(list.total, 5, 'Ghana and Zambia are out of scope for Kenya');
+  assert.equal(byRef['DRAFT-ready'].reminderState, 'ready');
+  assert.equal(byRef['DRAFT-recent'].reminderState, 'saved-recently');
+  assert.equal(byRef['DRAFT-reminded'].reminderState, 'reminded-recently');
+  assert.equal(byRef['DRAFT-applied'].canRemind, false);
+  assert.equal(byRef['DRAFT-noemail'].canRemind, false);
+  const everyCountry = await reminders.listIncompleteApplications(null);
+  assert.equal(everyCountry.total, 7);
+  assert.equal(everyCountry.rows.find((row) => row.draftReference === 'DRAFT-zm').reminderState, 'country-closed');
+  assert.equal(byRef['DRAFT-ready'].firstName, 'Wanjiru');
+
+  // Sending now skips the 7-day wait, but not the other checks, and stays in the country.
+  const sent = await reminders.sendReminderNow({ draftReference: 'DRAFT-reminded', country: 'Kenya' });
+  assert.equal(sent.sent, true);
+  assert.equal(state.emails.length, 1);
+  assert.equal(state.draftUpdates.length, 1);
+  await assert.rejects(reminders.sendReminderNow({ draftReference: 'DRAFT-applied', country: 'Kenya' }), { statusCode: 409 });
+  await assert.rejects(reminders.sendReminderNow({ draftReference: 'DRAFT-gh', country: 'Kenya' }), { statusCode: 404 });
 });
 
 test('the dashboard counts academy applicants by course and training centre', () => {
