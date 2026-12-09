@@ -345,6 +345,18 @@ function countWords(value) {
   return String(value || "").trim().split(/\s+/).filter(Boolean).length;
 }
 
+// Open-text answers with a word range (metadata.minWords / maxWords). The same rule runs in the form.
+function getWordCountProblem(question, answer) {
+  const text = String(answer ?? "").trim();
+  if (!text) return "";
+  const words = countWords(text);
+  const minWords = Number(question.metadata?.minWords) || 0;
+  const maxWords = Number(question.metadata?.maxWords) || 0;
+  if (minWords && words < minWords) return `write at least ${minWords} words (this answer has ${words}).`;
+  if (maxWords && words > maxWords) return `write no more than ${maxWords} words (this answer has ${words}).`;
+  return "";
+}
+
 function isValidYear(value) {
   const year = Number(value);
   const currentYear = new Date().getFullYear();
@@ -478,11 +490,12 @@ function validateQuestionFormats(responses = [], questions = registrationFormQue
       });
     }
 
-    if (question.metadata?.maxWords && countWords(answer) > Number(question.metadata.maxWords)) {
+    const wordProblem = getWordCountProblem(question, answer);
+    if (wordProblem) {
       invalidQuestions.push({
         questionCode: question.questionCode,
         questionText: question.questionText,
-        message: `${question.questionText} must be no more than ${question.metadata.maxWords} words.`,
+        message: `${question.questionText}: ${wordProblem}`,
       });
     }
 
@@ -2360,4 +2373,5 @@ module.exports = {
   discardRegistrationDraft,
   // Exported for the eligibility tests.
   calculateEligibility,
+  getWordCountProblem,
 };

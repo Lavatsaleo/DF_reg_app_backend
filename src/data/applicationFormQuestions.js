@@ -816,11 +816,13 @@ function academyQuestions(pathway) {
     {
       questionNumber: next(),
       questionCode: "MOTIVATION",
-      questionText: "Why have you applied for this training programme, and how do you expect it to help you achieve your future employment goals? Please tell us about your motivation, what you hope to learn, and how you plan to use these skills after completing the training. (Maximum 200 words)",
+      questionText: "Why have you applied for this training programme, and how do you expect it to help you achieve your future employment goals? Please tell us about your motivation, what you hope to learn, and how you plan to use these skills after completing the training. (50 to 200 words)",
       section: motivationSection,
       responseType: "LONG_TEXT",
       required: true,
+      helpText: "Write between 50 and 200 words.",
       metadata: {
+        minWords: 50,
         maxWords: 200,
         sectionIntro: "The questions in this section ask about your interest in the programme, your goals, your current skills and your readiness to participate in the training.",
       },
@@ -1176,8 +1178,8 @@ const entrepreneurshipMotivationQuestions = [
     section: ENTREPRENEUR_MOTIVATION_SECTION,
     responseType: "LONG_TEXT",
     required: true,
-    helpText: "Maximum 200 words.",
-    metadata: { maxWords: 200 },
+    helpText: "Write between 50 and 200 words.",
+    metadata: { minWords: 50, maxWords: 200 },
   },
   {
     questionCode: "MOTIVATION",
@@ -1185,8 +1187,8 @@ const entrepreneurshipMotivationQuestions = [
     section: ENTREPRENEUR_MOTIVATION_SECTION,
     responseType: "LONG_TEXT",
     required: true,
-    helpText: "Maximum 200 words.",
-    metadata: { maxWords: 200 },
+    helpText: "Write between 50 and 200 words.",
+    metadata: { minWords: 50, maxWords: 200 },
   },
 ];
 
