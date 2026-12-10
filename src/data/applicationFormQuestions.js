@@ -1174,7 +1174,8 @@ const entrepreneurshipMotivationQuestions = [
   },
   {
     questionCode: "BUSINESS_DESCRIPTION",
-    questionText: "Describe your business idea or existing business.",
+    questionText:
+      "Briefly describe your business idea or existing business. What product or service do you offer or plan to offer? What problem does it solve, and how do you use or plan to use digital technology?",
     section: ENTREPRENEUR_MOTIVATION_SECTION,
     responseType: "LONG_TEXT",
     required: true,
@@ -1183,7 +1184,8 @@ const entrepreneurshipMotivationQuestions = [
   },
   {
     questionCode: "MOTIVATION",
-    questionText: "Why do you want to join this training?",
+    questionText:
+      "Why do you want to join this training? Describe what you hope to learn and how the training will help you develop your business idea or grow your business.",
     section: ENTREPRENEUR_MOTIVATION_SECTION,
     responseType: "LONG_TEXT",
     required: true,
