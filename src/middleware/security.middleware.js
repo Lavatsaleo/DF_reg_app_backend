@@ -108,7 +108,13 @@ const rateLimits = {
     message: "Too many attempts. Please wait 15 minutes and try again.",
   }),
   draftSave: createRateLimiter({ name: "draft-save", windowMs: 15 * MINUTE, max: 300 }),
-  applicationSubmit: createRateLimiter({ name: "application-submit", windowMs: 60 * MINUTE, max: 10 }),
+  // Country offices and cyber cafes submit for many applicants from one internet connection.
+  applicationSubmit: createRateLimiter({
+    name: "application-submit",
+    windowMs: 60 * MINUTE,
+    max: 40,
+    message: "Too many applications have been sent from this internet connection in the last hour. Your answers are saved. Please wait a while and press Submit again.",
+  }),
   contactRequest: createRateLimiter({ name: "contact-request", windowMs: 60 * MINUTE, max: 10 }),
   // "Tell me when applications open": one IP may be a training centre or cybercafe used by many people.
   interestSignup: createRateLimiter({ name: "interest-signup", windowMs: 60 * MINUTE, max: 30 }),

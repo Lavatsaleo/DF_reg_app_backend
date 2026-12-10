@@ -4,6 +4,7 @@ const { rateLimits } = require("../middleware/security.middleware");
 const {
   listParticipants,
   getParticipantProfile,
+  getUnfinishedApplication,
   downloadParticipantDocument,
   resendOutcomeEmail,
   updateParticipantEmail,
@@ -14,6 +15,8 @@ const router = express.Router();
 
 router.use(requireAuth, requireRoles("ADMIN", "COUNTRY_ADMIN"));
 router.get("/", listParticipants);
+// An application someone started and has not submitted (before /:participantId).
+router.get("/drafts/:draftReference", getUnfinishedApplication);
 router.get("/:participantId", getParticipantProfile);
 router.get("/:participantId/documents/:documentId", downloadParticipantDocument);
 router.post("/:participantId/outcome-email", rateLimits.adminPasswordReset, resendOutcomeEmail);

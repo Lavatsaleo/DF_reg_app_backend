@@ -16,6 +16,7 @@ const {
   getRequestedCountry,
   isSuperAdmin,
   canAccessCountry,
+  getUserCountry,
 } = require("../utils/countryAccess");
 const {
   IDENTITY_REVEALED_STATUSES,
@@ -27,6 +28,8 @@ const {
 const { isApplicationEnded, isActiveIdentityConflict } = require("../utils/applicationIdentity");
 const { normalizeEmail } = require("../utils/normalizers");
 const { getEmailProblem } = require("../utils/emailCheck");
+const { getIncompleteDraft } = require("../services/bulkDraftReminder.service");
+const { getApplicationQuestionsForPathway } = require("../data/applicationFormQuestions");
 const { getNotSelectedReason, resendApplicationOutcome } = require("../services/applicationOutcome.service");
 const {
   NEEDS_CHECK_STATUSES,
@@ -194,6 +197,7 @@ async function listParticipants(req, res) {
       }),
       prisma.applicant.count({ where: { AND: [...baseWhere.AND, needsCheckWhere()] } }),
     ]);
+    const unfinishedCount = await countUnfinishedApplications(req.user, req.query);
 
     const stageCounts = Object.fromEntries(STAGES.map((item) => [item.key, 0]));
     let allCount = 0;
@@ -214,6 +218,8 @@ async function listParticipants(req, res) {
       totalPages: Math.max(1, Math.ceil(total / pageSize)),
       stages: STAGES.map(({ key, label }) => ({ key, label, count: stageCounts[key] })),
       allCount,
+      // Started an application and not submitted it yet (listed from saved applications, not here).
+      unfinishedCount,
       country: isSuperAdmin(req.user) ? null : req.user.country,
       courses: courseCounts
         .map((row) => ({ value: row.preferredCourse, count: row._count._all }))
@@ -724,11 +730,138 @@ async function updateParticipantEmail(req, res) {
   }
 }
 
+/* ----------------------------------------------------------------------------
+ * Unfinished applications (saved, not submitted)
+ * ------------------------------------------------------------------------- */
+
+// The country whose unfinished applications the user may see: null = every country (super admins).
+function getUnfinishedScope(user, requested) {
+  if (isSuperAdmin(user)) return getRequestedCountry(user, requested) || null;
+  const country = getUserCountry(user);
+  if (!country) throw new RequestError(403, "Your account is not assigned to a country. Ask a super admin to correct it.");
+  return country;
+}
+
+async function countUnfinishedApplications(user, query = {}) {
+  try {
+    const country = getUnfinishedScope(user, query.country);
+    const pathway = String(query.pathway || "").toUpperCase();
+    return await prisma.registrationDraft.count({
+      where: {
+        status: "INCOMPLETE",
+        ...(PATHWAYS.includes(pathway) ? { pathway } : {}),
+        ...(country ? { answers: { path: "$.COUNTRY", equals: country } } : {}),
+      },
+    });
+  } catch (error) {
+    if (!(error instanceof RequestError)) console.error("Count unfinished applications failed:", error);
+    return 0;
+  }
+}
+
+function isEmptyAnswer(value) {
+  return value === null || value === undefined || value === "" || (Array.isArray(value) && value.length === 0);
+}
+
+// Codes kept from a country admin in a saved application: identity numbers, signatures and the like.
+// Name, email and phone stay visible, as in the unfinished applications list, so staff can follow up.
+const DRAFT_CONTACT_CODES = new Set(["FIRST_NAME", "MIDDLE_NAME", "LAST_NAME", "EMAIL", "CONTACT_NUMBER"]);
+
+// The saved answers grouped by the sections of the form, in form order, with the question wording.
+function buildDraftSections(answers, pathway, { hideIdentity }) {
+  const sections = [];
+  const byTitle = new Map();
+  const seen = new Set();
+  const add = (title, answer) => {
+    if (!byTitle.has(title)) {
+      const section = { title, answers: [] };
+      byTitle.set(title, section);
+      sections.push(section);
+    }
+    byTitle.get(title).answers.push(answer);
+  };
+
+  for (const question of getApplicationQuestionsForPathway(pathway)) {
+    const code = question.questionCode;
+    seen.add(code);
+    if (question.hiddenFromApplicant || HIDDEN_ANSWER_CODES.has(code)) continue;
+    const value = answers[code];
+    if (isEmptyAnswer(value)) continue;
+    const signature = isSignature(code, value);
+    const hidden = hideIdentity && !DRAFT_CONTACT_CODES.has(code) && isIdentifyingQuestionCode(code);
+    add(question.section || "Other answers", {
+      code,
+      question: question.questionText,
+      type: signature ? "SIGNATURE" : question.responseType,
+      hidden,
+      value: hidden ? null : value,
+    });
+  }
+  return sections;
+}
+
+// GET /api/participants/drafts/:draftReference: one unfinished application, for following up.
+async function getUnfinishedApplication(req, res) {
+  try {
+    res.set("Cache-Control", "no-store");
+    const country = isSuperAdmin(req.user) ? null : getUnfinishedScope(req.user);
+    const draft = await getIncompleteDraft(req.params.draftReference, country);
+    if (!draft) throw new RequestError(404, "That unfinished application was not found. It may have been submitted or deleted.");
+
+    const answers = draft.answers && typeof draft.answers === "object" ? draft.answers : {};
+    const hideIdentity = !isSuperAdmin(req.user);
+    // Same answer checks as Submit (loaded here to avoid a circular require at start-up).
+    const { checkDraftForSubmission } = require("./registration.controller");
+    const check = checkDraftForSubmission(answers, draft.pathway);
+
+    console.info("[participants] unfinished application viewed", { draftReference: draft.draftReference, by: req.user?.id });
+    return res.json({
+      success: true,
+      draft: {
+        draftReference: draft.draftReference,
+        name: [answers.FIRST_NAME, answers.MIDDLE_NAME, answers.LAST_NAME].map((part) => String(part || "").trim()).filter(Boolean).join(" ") || null,
+        email: draft.email || String(answers.EMAIL || "").trim() || null,
+        contactNumber: draft.contactNumber || String(answers.CONTACT_NUMBER || "").trim() || null,
+        country: draft.country || null,
+        pathway: draft.pathway,
+        completionPercent: draft.completionPercent || 0,
+        startedAt: draft.createdAt,
+        lastSavedAt: draft.lastSavedAt,
+        reminderSentAt: draft.reminderSentAt,
+        reminderState: draft.reminderState,
+        reminderStateLabel: draft.reminderStateLabel,
+        canRemind: draft.canRemind,
+        alreadyApplied: draft.alreadyApplied,
+        submitFailure: draft.submitFailureCount > 0
+          ? { at: draft.submitFailedAt, reason: draft.submitFailureReason, count: draft.submitFailureCount }
+          : null,
+        submitCheck: {
+          countryOpen: check.countryOpen,
+          problems: check.problems.slice(0, 50).map((item) => ({
+            code: item.questionCode,
+            question: item.questionText,
+            // Drop the question wording repeated at the start of the message.
+            message: String(item.message || "").startsWith(`${item.questionText}`)
+              ? String(item.message).slice(String(item.questionText).length).replace(/^[\s:]+/, "").replace(/^./, (c) => c.toUpperCase())
+              : item.message,
+          })),
+        },
+        sections: buildDraftSections(answers, draft.pathway, { hideIdentity }),
+      },
+    });
+  } catch (error) {
+    if (error instanceof RequestError) return res.status(error.status).json({ success: false, message: error.message });
+    console.error("Unfinished application failed:", error);
+    return res.status(500).json({ success: false, message: "We could not load this unfinished application. Please try again." });
+  }
+}
+
 module.exports = {
   STAGES,
   updateParticipantEmail,
   resendOutcomeEmail,
   listParticipants,
   getParticipantProfile,
+  getUnfinishedApplication,
   downloadParticipantDocument,
 };

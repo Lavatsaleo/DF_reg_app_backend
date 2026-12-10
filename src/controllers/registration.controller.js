@@ -1441,7 +1441,88 @@ async function discardRegistrationDraft(req, res) {
   }
 }
 
+/*
+ * Records a failed submission against the saved application, so staff can see who is stuck at the
+ * last step and why. Only server-written text is stored. Never throws.
+ */
+async function recordSubmitFailure(draftReference, reason) {
+  const reference = String(draftReference || "").trim().toUpperCase();
+  if (!reference.startsWith("DRAFT-")) return false;
+  try {
+    const result = await prisma.registrationDraft.updateMany({
+      where: { draftReference: reference, status: "INCOMPLETE" },
+      data: {
+        submitFailedAt: new Date(),
+        submitFailureReason: String(reason || "Unknown error").slice(0, 300),
+        submitFailureCount: { increment: 1 },
+      },
+    });
+    return result.count > 0;
+  } catch (error) {
+    console.error("Could not record a failed submission:", error.message);
+    return false;
+  }
+}
+
+// "Some required questions are missing (EMAIL, MOTIVATION)": the codes help staff see what to fix.
+function describeSubmitFailure(statusCode, body = {}) {
+  const codes = [...(body.missingRequiredQuestions || []), ...(body.invalidQuestions || [])]
+    .map((item) => item?.questionCode)
+    .filter(Boolean);
+  const detail = codes.length ? ` (${[...new Set(codes)].slice(0, 6).join(", ")})` : "";
+  return `${statusCode}: ${body.message || "Error"}${detail}`;
+}
+
+/*
+ * Reported by the form when submitting failed before the server could record it: no connection,
+ * documents too large for the web server, too many submissions from one connection, or the server
+ * not answering. Needs the saved application's private token, so nobody else can mark it.
+ */
+const CLIENT_FAILURE_REASONS = {
+  network: "No connection to the server (the internet dropped, or the upload took too long)",
+  "too-large": "The documents were too large to send",
+  "upload-rejected": "A document was refused (over 10 MB, or not a PDF, JPG or PNG)",
+  "rate-limited": "Too many submissions from the same internet connection",
+  server: "The server did not answer properly",
+  other: "Unexpected error in the browser",
+};
+
+async function reportSubmitFailure(req, res) {
+  try {
+    const draftReference = String(req.body?.draftReference || "").trim().toUpperCase();
+    const draftToken = typeof req.body?.draftToken === "string" ? req.body.draftToken : "";
+    const kind = Object.hasOwn(CLIENT_FAILURE_REASONS, req.body?.kind) ? req.body.kind : "other";
+    const status = Number.parseInt(req.body?.status, 10);
+    const draft = draftReference.startsWith("DRAFT-")
+      ? await prisma.registrationDraft.findUnique({ where: { draftReference } })
+      : null;
+    if (draft && draft.status === "INCOMPLETE" && draftTokenMatches(draft, draftToken)) {
+      const reason = `${Number.isFinite(status) && status > 0 ? `${status}: ` : ""}${CLIENT_FAILURE_REASONS[kind]}`;
+      await recordSubmitFailure(draftReference, reason);
+      console.warn("[registration] submit failed in the browser", { draftReference, kind, status: Number.isFinite(status) ? status : null });
+    }
+    // Same reply either way.
+    return res.json({ success: true });
+  } catch (error) {
+    console.error("Report submit failure error:", error);
+    return res.json({ success: true });
+  }
+}
+
 async function submitRegistration(req, res) {
+  // Any refusal or error below is recorded against the saved application (if there is one), and the
+  // reply says so, so the form does not report it a second time.
+  const sendJson = res.json.bind(res);
+  res.json = (body) => {
+    if (res.statusCode >= 400 && body && typeof body === "object") {
+      const reason = describeSubmitFailure(res.statusCode, body);
+      console.warn("[registration] submit refused", { draftReference: req.body?.draftReference || null, reason });
+      return recordSubmitFailure(req.body?.draftReference, reason)
+        .then((recorded) => sendJson({ ...body, failureRecorded: recorded }));
+    }
+    return sendJson(body);
+  };
+
   try {
     const { responses } = req.body;
 
@@ -2362,6 +2443,28 @@ async function verifyApplicationAccessCode(req, res) {
 }
 
 
+/*
+ * Runs the answer checks that Submit runs on a saved (unfinished) application, so staff can see why a
+ * form that shows 100% done is refused. Documents are sent only when the person presses Submit, so
+ * they cannot be checked here. Returns { countryOpen, problems: [{ questionCode, questionText, message }] }.
+ */
+function checkDraftForSubmission(answers = {}, pathway = "PHYSICAL_ACADEMY") {
+  const normalizedPathway = normalizePathway(pathway);
+  const responses = prepareResponsesForSubmission(
+    boundSubmittedResponses(buildResponsesFromAnswerObject(answers && typeof answers === "object" ? answers : {})),
+    normalizedPathway
+  );
+  const questions = getApplicationQuestionsForPathway(normalizedPathway);
+  const country = getAnswerValue(responses, "COUNTRY");
+  const problems = [
+    ...validateRequiredQuestions(responses, questions).map((item) => ({ ...item, message: "Not answered yet." })),
+    ...validateQuestionFormats(responses, questions),
+  ];
+  const consent = validateSubmissionConsent(responses);
+  if (!consent.valid) problems.push({ questionCode: "REGISTRATION_CONSENT", questionText: "Consent", message: "Consent has not been given yet." });
+  return { countryOpen: isCountryOpen(country), problems };
+}
+
 module.exports = {
   submitRegistration,
   getApplicants,
@@ -2371,6 +2474,8 @@ module.exports = {
   getRegistrationFormQuestions,
   saveRegistrationDraft,
   discardRegistrationDraft,
+  reportSubmitFailure,
+  checkDraftForSubmission,
   // Exported for the eligibility tests.
   calculateEligibility,
   getWordCountProblem,

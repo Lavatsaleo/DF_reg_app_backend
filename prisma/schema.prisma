@@ -871,6 +871,11 @@ model RegistrationDraft {
   lastSavedAt          DateTime @default(now())
   // When the "finish your application" reminder was last emailed.
   reminderSentAt       DateTime?
+  // The last time submitting this application failed, why, and how many times it has failed, so
+  // staff can see who is stuck at the end of the form.
+  submitFailedAt       DateTime?
+  submitFailureReason  String?   @db.VarChar(300)
+  submitFailureCount   Int       @default(0)
   submittedApplicantId String?
 
   createdAt DateTime @default(now())
@@ -968,4 +973,57 @@ model ApplicationInterest {
   @@unique([country, normalizedEmail])
   @@unique([country, normalizedPhone])
   @@index([country, createdAt])
+}
+
+// Issues country offices log about the live system (bugs, data problems, access, questions).
+// Country admins see and log issues for their own country; super admins see every country.
+model IssueReport {
+  id          String @id @default(uuid())
+  // Shown as ISS-0001.
+  issueNumber Int    @unique @default(autoincrement())
+
+  country     String
+  title       String @db.VarChar(200)
+  description String @db.Text
+  // APPLICATION_FORM, SKILLS_TEST, EMAIL, COMMITTEE_REVIEW, PARTICIPANTS, LOGIN_ACCESS, DATA, OTHER
+  category    String @default("OTHER")
+  // CRITICAL, HIGH, MEDIUM, LOW
+  priority    String @default("MEDIUM")
+  // NOT_STARTED, IN_PROGRESS, FIXED (set by the super admin)
+  status      String @default("NOT_STARTED")
+
+  // The application the issue is about, if any (e.g. APP-DF-2026-ABC123).
+  applicationReference String? @db.VarChar(60)
+
+  reportedById   String?
+  reportedByName String
+  // When it was marked Fixed.
+  resolvedAt     DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  updates IssueUpdate[]
+
+  @@index([country])
+  @@index([status])
+  @@index([priority])
+  @@index([createdAt])
+}
+
+// A comment on an issue, or a change to its status, priority or assignee (kept as history).
+model IssueUpdate {
+  id      String      @id @default(uuid())
+  issueId String
+  issue   IssueReport @relation(fields: [issueId], references: [id], onDelete: Cascade)
+
+  authorId   String?
+  authorName String
+  note       String? @db.Text
+  // [{ field, from, to }]
+  changes    Json?
+
+  createdAt DateTime @default(now())
+
+  @@index([issueId, createdAt])
 }

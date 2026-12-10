@@ -281,3 +281,12 @@ test('a resend that cannot be emailed leaves the earlier code working', async ()
   assert.ok(state.codes[0].consumedAt, 'a delivered new code replaces the earlier one');
   assert.equal(state.codes[1].consumedAt, undefined);
 });
+
+test('the list shows when someone tried to submit and it failed', async () => {
+  state.applicants = [];
+  state.drafts = [draft('stuck', { submitFailedAt: new Date(), submitFailureReason: '429: Too many requests', submitFailureCount: 3 }), draft('fine')];
+  const list = await reminders.listIncompleteApplications('Kenya');
+  const stuck = list.rows.find((row) => row.draftReference === 'DRAFT-stuck');
+  assert.deepEqual({ reason: stuck.submitFailure.reason, count: stuck.submitFailure.count }, { reason: '429: Too many requests', count: 3 });
+  assert.equal(list.rows.find((row) => row.draftReference === 'DRAFT-fine').submitFailure, null);
+});

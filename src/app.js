@@ -64,6 +64,8 @@ app.use("/api/participant-registration", participantRegistrationRoutes);
 app.use("/api/data", require("./routes/dataApi.routes"));
 // Participant directory and profiles (super admins and country admins).
 app.use("/api/participants", require("./routes/participants.routes"));
+// Issue log for the country offices.
+app.use("/api/issues", require("./routes/issueLog.routes"));
 
 app.use(notFound);
 app.use(errorHandler);

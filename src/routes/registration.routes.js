@@ -11,6 +11,7 @@ const {
   getRegistrationFormQuestions,
   saveRegistrationDraft,
   discardRegistrationDraft,
+  reportSubmitFailure,
   requestApplicationAccessCode,
   verifyApplicationAccessCode,
 } = require("../controllers/registration.controller");
@@ -29,6 +30,8 @@ router.get("/form/questions", getRegistrationFormQuestions);
 
 router.post("/drafts", rateLimits.draftSave, saveRegistrationDraft);
 router.post("/drafts/discard", rateLimits.draftSave, discardRegistrationDraft);
+// The form reports a submission that failed before reaching the server (no connection, too large).
+router.post("/drafts/submit-failed", rateLimits.draftSave, reportSubmitFailure);
 
 // "Finish your application" reminder emails to people with an unfinished application (staff only).
 router.get("/drafts/reminders", requireAuth, requireRoles("ADMIN", "COUNTRY_ADMIN"), getReminderStatus);

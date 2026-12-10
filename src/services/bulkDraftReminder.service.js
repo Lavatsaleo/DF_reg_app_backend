@@ -79,6 +79,9 @@ async function loadIncompleteDrafts(country = null, { id, draftReference } = {})
       lastSavedAt: true,
       reminderSentAt: true,
       createdAt: true,
+      submitFailedAt: true,
+      submitFailureReason: true,
+      submitFailureCount: true,
     },
     orderBy: { lastSavedAt: "asc" },
   });
@@ -139,12 +142,32 @@ async function listIncompleteApplications(country = null, { now = Date.now() } =
         reminderSentAt: draft.reminderSentAt,
         reminderState: state,
         reminderStateLabel: REMINDER_STATES[state],
+        // Tried to submit and it failed: they are stuck at the last step.
+        submitFailure: draft.submitFailureCount > 0
+          ? { at: draft.submitFailedAt, reason: draft.submitFailureReason, count: draft.submitFailureCount }
+          : null,
         // Staff may send one now unless there is nowhere to send it or nothing left to finish.
         canRemind: !["no-email", "already-applied", "country-closed"].includes(state),
       };
     })
     .sort((a, b) => new Date(b.lastSavedAt) - new Date(a.lastSavedAt));
   return { total: rows.length, limit: LIST_LIMIT, rows: rows.slice(0, LIST_LIMIT) };
+}
+
+// One unfinished application in scope, with where it stands for reminders (null if not found).
+async function getIncompleteDraft(draftReference, country = null, { now = Date.now() } = {}) {
+  const reference = String(draftReference || "").trim().toUpperCase();
+  if (!reference) return null;
+  const [draft] = await loadIncompleteDrafts(country, { draftReference: reference });
+  if (!draft) return null;
+  const state = reminderState(draft, now);
+  return {
+    ...draft,
+    country: draftCountry(draft),
+    reminderState: state,
+    reminderStateLabel: REMINDER_STATES[state],
+    canRemind: !["no-email", "already-applied", "country-closed"].includes(state),
+  };
 }
 
 function formatDate(date) {
@@ -273,6 +296,7 @@ module.exports = {
   REMINDER_STATES,
   findDraftsAwaitingReminder,
   listIncompleteApplications,
+  getIncompleteDraft,
   sendReminderNow,
   buildReminderEmail,
   startDraftReminders,
