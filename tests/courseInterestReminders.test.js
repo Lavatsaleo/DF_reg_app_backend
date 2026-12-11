@@ -143,13 +143,13 @@ function draft(id, extra = {}) {
   };
 }
 
-test('reminders go to unfinished applications only, in scope, and not twice in a week', async () => {
+test('reminders go to unfinished applications only, in scope, and not twice in 24 hours', async () => {
   state.drafts = [
     draft('d1'),
     draft('d2', { answers: { COUNTRY: 'Ghana' } }),
     draft('zm', { answers: { COUNTRY: 'Zambia' } }),
     draft('recent', { lastSavedAt: new Date(Date.now() - HOUR) }),
-    draft('reminded', { reminderSentAt: new Date(Date.now() - 2 * 24 * HOUR) }),
+    draft('reminded', { reminderSentAt: new Date(Date.now() - 12 * HOUR) }),
     draft('applied'),
     draft('noemail', { email: null }),
   ];
@@ -196,7 +196,7 @@ test('staff see every unfinished application with where it stands, and can send 
   state.drafts = [
     draft('ready'),
     draft('recent', { lastSavedAt: new Date(Date.now() - HOUR) }),
-    draft('reminded', { reminderSentAt: new Date(Date.now() - 2 * 24 * HOUR) }),
+    draft('reminded', { reminderSentAt: new Date(Date.now() - 12 * HOUR) }),
     draft('applied'),
     draft('noemail', { email: null, normalizedEmail: null }),
     draft('zm', { answers: { COUNTRY: 'Zambia' } }),

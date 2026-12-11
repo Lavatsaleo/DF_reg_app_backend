@@ -32,7 +32,6 @@ const { getIncompleteDraft } = require("../services/bulkDraftReminder.service");
 const { getApplicationQuestionsForPathway } = require("../data/applicationFormQuestions");
 const { getNotSelectedReason, resendApplicationOutcome } = require("../services/applicationOutcome.service");
 const {
-  NEEDS_CHECK_STATUSES,
   needsCheckWhere,
   notNeedsCheckWhere,
   isAwaitingEligibilityCheck,
@@ -47,30 +46,37 @@ const IDENTITY_HIDDEN_MESSAGE =
  * Stages: one plain-language step of the participant journey per status
  * ------------------------------------------------------------------------- */
 
+/*
+ * Someone is eligible or not. "Not eligible" covers both those the rules found not eligible and those
+ * held because an answer could not be checked automatically (education "Other", an unusual age): each
+ * shows the reasons, and staff decide whether to terminate the application or let it continue. This
+ * is the same group as the committee workspace's Not eligible list, less anyone already continued
+ * (they are eligible again and back in their stage).
+ */
 const STAGES = [
-  // Applications held for a manual eligibility check are counted under "Eligibility check" instead.
+  // Applications held for a manual eligibility check are counted under "Not eligible" instead.
   { key: "review", label: "Awaiting review", statuses: ["SUBMITTED", "PENDING_REVIEW", "SKILLS_TEST_COMPLETED_PENDING_REVIEW", "ELIGIBLE_PENDING_DHIS2_SYNC", "SYNCED_TO_DHIS2_PENDING_REVIEW", "UNDER_REVIEW", "SYNC_FAILED"], extraWhere: () => notNeedsCheckWhere() },
-  { key: "eligibility-check", label: "Eligibility check", statuses: NEEDS_CHECK_STATUSES, extraWhere: () => needsCheckWhere() },
   { key: "skills-test", label: "Skills test", statuses: ["ELIGIBLE_PENDING_SKILLS_TEST"] },
   { key: "selected", label: "Selected", statuses: ["APPROVED_FOR_ENROLLMENT", "PARTICIPANT_REGISTRATION_PENDING"] },
   { key: "verification", label: "Verification", statuses: ["PARTICIPANT_REGISTRATION_COMPLETED_PENDING_VERIFICATION"] },
   { key: "enrolled", label: "Enrolled", statuses: ["ENROLLED_IN_DHIS2_PROGRAM"] },
-  { key: "not-eligible", label: "Not eligible", statuses: ["INELIGIBLE"] },
+  { key: "not-eligible", label: "Not eligible", statuses: ["INELIGIBLE"], where: () => ({ OR: [{ status: "INELIGIBLE" }, needsCheckWhere()] }) },
   { key: "not-selected", label: "Not selected", statuses: ["REJECTED_BY_REVIEW_COMMITTEE"] },
 ];
 
-// The first stage listing a status wins; "Eligibility check" is decided per record (stageOf).
+// The first stage listing a status wins; a held application is "Not eligible", decided per record (stageOf).
 const STAGE_BY_STATUS = STAGES.reduce((map, stage) => {
   stage.statuses.forEach((status) => { if (!map[status]) map[status] = stage.key; });
   return map;
 }, {});
 
 function stageOf(record) {
-  if (isAwaitingEligibilityCheck(record)) return "eligibility-check";
+  if (isAwaitingEligibilityCheck(record)) return "not-eligible";
   return STAGE_BY_STATUS[record.status] || "review";
 }
 
 function stageWhere(stage) {
+  if (stage.where) return stage.where();
   return stage.extraWhere ? { AND: [{ status: { in: stage.statuses } }, stage.extraWhere()] } : { status: { in: stage.statuses } };
 }
 const PATHWAYS = ["PHYSICAL_ACADEMY", "VIRTUAL_ACADEMY", "DIGITAL_ENTREPRENEURSHIP"];
@@ -206,8 +212,8 @@ async function listParticipants(req, res) {
       const key = STAGE_BY_STATUS[row.status];
       if (key) stageCounts[key] += row._count._all;
     }
-    // Held for a manual check: counted by status under "Awaiting review" above, moved here.
-    stageCounts["eligibility-check"] = needsCheckCount;
+    // Held for a manual check: counted by status under "Awaiting review" above, moved to "Not eligible".
+    stageCounts["not-eligible"] += needsCheckCount;
     stageCounts.review = Math.max(0, stageCounts.review - needsCheckCount);
 
     return res.json({
@@ -243,6 +249,10 @@ async function listParticipants(req, res) {
         preferredCourse: record.preferredCourse,
         status: record.status,
         stage: stageOf(record),
+        // Not eligible: whether staff still have to decide (terminate or continue) or have terminated it.
+        eligibilityDecision: stageOf(record) === "not-eligible"
+          ? record.eligibilityReviewDecision === "TERMINATE" ? "terminated" : "decision-needed"
+          : null,
         skillsTest: record.skillsTestAttempts[0] || null,
         committeeDecision: latestDecision(record),
         createdAt: record.createdAt,
@@ -327,10 +337,12 @@ function buildJourney(applicant) {
     PARTICIPANT_REGISTRATION_COMPLETED_PENDING_VERIFICATION: 5,
     ENROLLED_IN_DHIS2_PROGRAM: 6,
   }[status] ?? 3;
+  // Held because an answer could not be checked automatically: not eligible until staff decide.
+  const heldForCheck = isAwaitingEligibilityCheck(applicant);
 
   const steps = [
     { key: "applied", label: "Applied", date: applicant.createdAt },
-    { key: "eligibility", label: "Eligibility check", date: applicant.screenedAt || applicant.createdAt },
+    { key: "eligibility", label: "Eligibility", date: applicant.screenedAt || applicant.createdAt },
     { key: "skills-test", label: "Basic IT skills test", date: attempt?.submittedAt || null, skipped: !needsTest },
     { key: "review", label: "Committee review", date: review?.reviewedAt || null },
     { key: "registration", label: "Participant registration", date: registrationSubmitted?.submittedAt || firstDate("PARTICIPANT_REGISTRATION_COMPLETED_PENDING_VERIFICATION") },
@@ -341,6 +353,7 @@ function buildJourney(applicant) {
   return steps.map((step, index) => {
     let state = index < stageIndex ? "done" : index === stageIndex ? "current" : "upcoming";
     if (step.skipped) state = "skipped";
+    if (heldForCheck) state = index === 0 ? "done" : index === 1 ? "failed" : step.skipped ? "skipped" : "upcoming";
     if (status === "INELIGIBLE" && index === 1) state = "failed";
     if (status === "REJECTED_BY_REVIEW_COMMITTEE" && index === 3) state = "failed";
     if (status === "ENROLLED_IN_DHIS2_PROGRAM") state = step.skipped ? "skipped" : "done";

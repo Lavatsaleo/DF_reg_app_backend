@@ -115,6 +115,7 @@ async function createParticipantRegistrationInvitation(tx, applicant) {
       applicantId: applicant.id,
       tokenHash,
       emailTo: applicant.email,
+      invitationUrl,
       formVersion: PARTICIPANT_REGISTRATION_FORM_VERSION,
       expiresAt,
       status: "PENDING",

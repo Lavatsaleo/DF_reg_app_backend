@@ -698,19 +698,30 @@ function buildDraftPublicPayload(draft, { includeAnswers = false } = {}) {
   };
 }
 
-// Saved numbers include the country dial code (254712345678), but applicants often type the local
-// form (0712345678). Returns every stored form the typed number could match.
+// Saved numbers include the country dial code (254712345678), but applicants type the number in many
+// ways: 0712345678, 712345678 (the form shows "+254" beside the box and asks for this one), +254712345678
+// or +254 0712345678. Returns every stored form the typed number could match.
 function getContactNumberCandidates(value) {
   const digits = normalizeContactNumber(value);
   if (!digits || digits.length < 7) return [];
   const candidates = new Set([digits]);
-  if (digits.startsWith("0")) {
-    for (const dialCode of Object.values(COUNTRY_DIAL_CODES)) {
-      const dialDigits = String(dialCode || "").replace(/\D/g, "");
-      if (dialDigits) candidates.add(`${dialDigits}${digits.replace(/^0+/, "")}`);
+  for (const dialCode of Object.values(COUNTRY_DIAL_CODES)) {
+    const dialDigits = String(dialCode || "").replace(/\D/g, "");
+    if (!dialDigits) continue;
+    if (digits.startsWith(dialDigits)) {
+      // +254 0712345678: the 0 after the country code is not stored.
+      const local = digits.slice(dialDigits.length);
+      if (local.startsWith("0")) candidates.add(`${dialDigits}${local.replace(/^0+/, "")}`);
+    } else {
+      candidates.add(`${dialDigits}${digits.replace(/^0+/, "")}`);
     }
   }
   return [...candidates];
+}
+
+// Digits with spaces, +, brackets, dots or dashes only: a reference such as DRAFT-DF-2026-123456 is not a number.
+function looksLikePhoneNumber(value) {
+  return /^[\d\s+().-]+$/.test(String(value || "").trim());
 }
 
 async function findIncompleteDraftByIdentifier(identifier) {
@@ -737,7 +748,7 @@ async function findIncompleteDraftByIdentifier(identifier) {
       : null;
   }
 
-  const contactNumberCandidates = getContactNumberCandidates(cleanIdentifier);
+  const contactNumberCandidates = looksLikePhoneNumber(cleanIdentifier) ? getContactNumberCandidates(cleanIdentifier) : [];
   if (contactNumberCandidates.length) {
     return prisma.registrationDraft.findFirst({
       where: {
@@ -1509,12 +1520,16 @@ async function reportSubmitFailure(req, res) {
   }
 }
 
-async function submitRegistration(req, res) {
-  // Any refusal or error below is recorded against the saved application (if there is one), and the
-  // reply says so, so the form does not report it a second time.
+/*
+ * Runs after the upload is read (so the form fields are available) and before the consent check:
+ * any refusal or error from here on is recorded against the saved application (if there is one), and
+ * the reply says so, so the form does not report it a second time.
+ */
+function recordSubmitRefusals(req, res, next) {
   const sendJson = res.json.bind(res);
   res.json = (body) => {
-    if (res.statusCode >= 400 && body && typeof body === "object") {
+    // "Already applied" (409 duplicate) is shown to the person as their existing application, not a failure.
+    if (res.statusCode >= 400 && body && typeof body === "object" && !body.duplicate) {
       const reason = describeSubmitFailure(res.statusCode, body);
       console.warn("[registration] submit refused", { draftReference: req.body?.draftReference || null, reason });
       return recordSubmitFailure(req.body?.draftReference, reason)
@@ -1522,7 +1537,10 @@ async function submitRegistration(req, res) {
     }
     return sendJson(body);
   };
+  next();
+}
 
+async function submitRegistration(req, res) {
   try {
     const { responses } = req.body;
 
@@ -2283,9 +2301,19 @@ async function findApplicationForLookup(identifier, { include } = {}) {
 
   const upperIdentifier = cleanIdentifier.toUpperCase();
   const normalizedEmail = cleanIdentifier.includes("@") ? normalizeEmail(cleanIdentifier) : null;
-  const contactNumberCandidates = normalizedEmail ? [] : getContactNumberCandidates(cleanIdentifier);
+  const contactNumberCandidates = normalizedEmail || !looksLikePhoneNumber(cleanIdentifier) ? [] : getContactNumberCandidates(cleanIdentifier);
 
   let applicant = await prisma.applicant.findUnique({ where: { applicationReference: upperIdentifier }, include });
+  // A saved application reference from an old "finish your application" email, after it was submitted.
+  if (!applicant && upperIdentifier.startsWith("DRAFT-")) {
+    const closedDraft = await prisma.registrationDraft.findUnique({
+      where: { draftReference: upperIdentifier },
+      select: { status: true, submittedApplicantId: true },
+    });
+    if (closedDraft?.status !== "INCOMPLETE" && closedDraft?.submittedApplicantId) {
+      applicant = await prisma.applicant.findUnique({ where: { id: closedDraft.submittedApplicantId }, include });
+    }
+  }
   // Someone may have applied again after a rejection: show the newest application that can be tracked.
   if (!applicant && normalizedEmail) {
     applicant = await prisma.applicant.findFirst({
@@ -2396,6 +2424,10 @@ async function requestApplicationAccessCode(req, res) {
         purposeText: match.kind === "APPLICANT" ? "see your application status" : "continue your saved application",
       });
       if (!result.issued) console.warn("[application-access] code not issued", { kind: match.kind, reason: result.reason });
+    } else {
+      // Logged without the details themselves, to show how often people type details that match nothing.
+      const typed = identifier.includes("@") ? "email" : /^(draft-|app-)/i.test(identifier) ? "reference" : "phone or other";
+      console.info("[application-access] no code sent", { reason: match ? "no email on the application" : "no application matched", typed });
     }
 
     return res.status(202).json({ success: true, message: ACCESS_CODE_SENT_MESSAGE });
@@ -2475,8 +2507,11 @@ module.exports = {
   saveRegistrationDraft,
   discardRegistrationDraft,
   reportSubmitFailure,
+  recordSubmitRefusals,
   checkDraftForSubmission,
-  // Exported for the eligibility tests.
+  // Exported for the tests.
+  getContactNumberCandidates,
+  looksLikePhoneNumber,
   calculateEligibility,
   getWordCountProblem,
 };

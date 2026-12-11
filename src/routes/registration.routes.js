@@ -12,6 +12,7 @@ const {
   saveRegistrationDraft,
   discardRegistrationDraft,
   reportSubmitFailure,
+  recordSubmitRefusals,
   requestApplicationAccessCode,
   verifyApplicationAccessCode,
 } = require("../controllers/registration.controller");
@@ -44,6 +45,7 @@ router.post(
   "/",
   rateLimits.applicationSubmit,
   upload.array("documents", 10),
+  recordSubmitRefusals,
   requireApplicationConsent,
   submitRegistration
 );
@@ -53,8 +55,8 @@ router.get("/", requireAuth, requireRoles("ADMIN"), getApplicants);
 
 // Status checks and resuming a saved draft: a one-time code goes to the email on the application first.
 // Must come before /:id so Express does not treat "status" as an applicant id.
-router.post("/status/request-code", rateLimits.verificationCodeRequest, requestApplicationAccessCode);
-router.post("/status/verify", rateLimits.verificationCodeVerify, verifyApplicationAccessCode);
+router.post("/status/request-code", rateLimits.verificationCodeRequestByAddress, rateLimits.verificationCodeRequest, requestApplicationAccessCode);
+router.post("/status/verify", rateLimits.verificationCodeVerifyByAddress, rateLimits.verificationCodeVerify, verifyApplicationAccessCode);
 
 // Countries not open for applications yet, and the "tell me when applications open" list.
 router.get("/country-availability", getCountryAvailabilityHandler);

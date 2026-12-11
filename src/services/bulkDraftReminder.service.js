@@ -1,15 +1,14 @@
 /*
- * "Finish your application" reminders for people who saved an application but did not submit it,
- * for example because the code to continue never reached them while email was not working.
- * Started from the committee workspace by super admins and country admins.
+ * "Finish your application" reminders for people who saved an application but did not submit it.
+ * Sent automatically every 24 hours (autoReminder.service), and by staff from the committee workspace
+ * (everyone due at once, or one person).
  *
  * Who is reminded: unfinished applications with an email address, in a country that is open, not
- * saved in the last few hours (the person may be filling it in now), not reminded in the last
- * REMIND_AGAIN_DAYS days, and where the person has not already submitted an application another way.
+ * saved in the last REMIND_AGAIN_HOURS (the person may be filling it in now), not reminded in the last
+ * REMIND_AGAIN_HOURS, and where the person has not already submitted an application another way.
  *
  * The email does not contain a code (a code lasts 10 minutes). It links to "Continue my application"
- * with the saved application's reference filled in; the person asks for a code there and it arrives
- * at once now that email works. Sending runs through bulkEmailJob.service, one email at a time.
+ * with the saved application's reference filled in; the person asks for a code there.
  */
 const prisma = require("../config/prisma");
 const { sendEmail, isSmtpConfigured } = require("./email.service");
@@ -21,8 +20,9 @@ const bulkJob = require("./bulkEmailJob.service");
 const KIND = "draft-reminders";
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
-const REMIND_AGAIN_DAYS = 7;
-const RECENTLY_SAVED_HOURS = 3;
+// One reminder every 24 hours at most, and none within 24 hours of the person last saving.
+const REMIND_AGAIN_HOURS = 24;
+const RECENTLY_SAVED_HOURS = 24;
 const PATHWAY_TITLES = {
   PHYSICAL_ACADEMY: "Physical Academy",
   VIRTUAL_ACADEMY: "Virtual Academy",
@@ -40,16 +40,16 @@ const REMINDER_STATES = {
   "no-email": "No email address",
   "country-closed": "Country not open yet",
   "already-applied": "Already applied another way",
-  "saved-recently": "Saved in the last few hours",
-  "reminded-recently": "Reminded in the last 7 days",
+  "saved-recently": "Saved in the last 24 hours",
+  "reminded-recently": "Reminded in the last 24 hours",
 };
 
 function reminderState(draft, now = Date.now()) {
   if (!String(draft.email || "").trim() || !draft.normalizedEmail) return "no-email";
   if (!isCountryOpen(draftCountry(draft))) return "country-closed";
   if (draft.alreadyApplied) return "already-applied";
-  if (new Date(draft.lastSavedAt).getTime() >= now - RECENTLY_SAVED_HOURS * HOUR_MS) return "saved-recently";
-  if (draft.reminderSentAt && new Date(draft.reminderSentAt).getTime() >= now - REMIND_AGAIN_DAYS * DAY_MS) return "reminded-recently";
+  if (new Date(draft.lastSavedAt).getTime() > now - RECENTLY_SAVED_HOURS * HOUR_MS) return "saved-recently";
+  if (draft.reminderSentAt && new Date(draft.reminderSentAt).getTime() > now - REMIND_AGAIN_HOURS * HOUR_MS) return "reminded-recently";
   return "ready";
 }
 
@@ -78,6 +78,7 @@ async function loadIncompleteDrafts(country = null, { id, draftReference } = {})
       completionPercent: true,
       lastSavedAt: true,
       reminderSentAt: true,
+      reminderCount: true,
       createdAt: true,
       submitFailedAt: true,
       submitFailureReason: true,
@@ -182,13 +183,12 @@ function buildReminderEmail(draft) {
   const keptUntil = formatDate(new Date(draft.lastSavedAt).getTime() + retentionDays() * DAY_MS);
 
   const lines = [
-    `You started a Digital Futures ${pathway} application but have not submitted it yet. Your answers are saved.`,
-    "We are sorry if you tried to continue and did not receive the 6-digit code. Our emails were not working for a few days. This is now fixed.",
+    `You started a Digital Futures ${pathway} application but have not submitted it yet. Your answers are saved, so you can continue from where you stopped.`,
   ];
   const steps = [
     "Open the link below.",
     "Your saved application reference is already filled in. Select \"Send me a code\".",
-    "Enter the 6-digit code we email you. It works for 10 minutes. If it expires, select \"Send a new code\".",
+    "Enter the 6-digit code we email you. It works for 10 minutes. If it does not arrive within a few minutes, check your spam or junk folder, then select \"Send a new code\".",
     "Finish your application and submit it.",
   ];
 
@@ -225,6 +225,13 @@ function buildReminderEmail(draft) {
   return { subject: "Finish your Digital Futures application", text, html };
 }
 
+function markReminded(draftId) {
+  return prisma.registrationDraft.update({
+    where: { id: draftId },
+    data: { reminderSentAt: new Date(), reminderCount: { increment: 1 } },
+  });
+}
+
 async function sendReminder(draftId) {
   // Re-check: the person may have submitted or saved since the run began.
   const [draft] = await findDraftsAwaitingReminder(null, { id: draftId });
@@ -232,9 +239,7 @@ async function sendReminder(draftId) {
 
   const message = buildReminderEmail(draft);
   const result = await sendEmail({ to: draft.email, ...message });
-  if (result?.sent) {
-    await prisma.registrationDraft.update({ where: { id: draft.id }, data: { reminderSentAt: new Date() } });
-  }
+  if (result?.sent) await markReminded(draft.id);
   return result;
 }
 
@@ -260,7 +265,7 @@ async function getDraftReminderStatus({ user, country }) {
   return {
     waitingCount: waiting.length,
     smtpConfigured: isSmtpConfigured(),
-    remindAgainDays: REMIND_AGAIN_DAYS,
+    remindAgainHours: REMIND_AGAIN_HOURS,
     ...bulkJob.getJobStatus(user, KIND),
   };
 }
@@ -282,9 +287,7 @@ async function sendReminderNow({ draftReference, country = null }) {
   if (state === "country-closed") throw bulkJob.jobError(409, "Applications are not open in this country yet, so the person cannot finish the application.");
 
   const result = await sendEmail({ to: draft.email, ...buildReminderEmail(draft) });
-  if (result?.sent) {
-    await prisma.registrationDraft.update({ where: { id: draft.id }, data: { reminderSentAt: new Date() } });
-  }
+  if (result?.sent) await markReminded(draft.id);
   return { sent: Boolean(result?.sent), reason: result?.sent ? null : result?.reason || "The email could not be sent.", email: draft.email };
 }
 

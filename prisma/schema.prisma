@@ -471,6 +471,10 @@ model BasicSkillsTestInvitation {
   // True for the one replacement link an applicant may ask for themselves (valid for 24 hours).
   requestedByApplicant Boolean @default(false)
 
+  // "Finish your test" reminders (autoReminder.service): when the last was sent, and how many.
+  reminderSentAt DateTime?
+  reminderCount  Int       @default(0)
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -489,6 +493,9 @@ model ParticipantRegistrationInvitation {
   applicantId String
   tokenHash   String @unique
   emailTo     String?
+  // The link as emailed, so reminders can repeat it (as BasicSkillsTestInvitation does). Older
+  // invitations have none: their first reminder gives the same invitation a new link.
+  invitationUrl String? @db.Text
 
   formVersion String @default("DF-02-PARTICIPANT-REGISTRATION-BASELINE-V1.0-2026-09-29")
   status      ParticipantRegistrationInvitationStatus @default(PENDING)
@@ -516,6 +523,10 @@ model ParticipantRegistrationInvitation {
   */
   accessSessionHash      String?
   accessSessionExpiresAt DateTime?
+
+  // "Finish your registration" reminders (autoReminder.service): when the last was sent, and how many.
+  reminderSentAt DateTime?
+  reminderCount  Int       @default(0)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -869,8 +880,9 @@ model RegistrationDraft {
 
   status               String  @default("INCOMPLETE")
   lastSavedAt          DateTime @default(now())
-  // When the "finish your application" reminder was last emailed.
+  // When the "finish your application" reminder was last emailed, and how many have been sent.
   reminderSentAt       DateTime?
+  reminderCount        Int       @default(0)
   // The last time submitting this application failed, why, and how many times it has failed, so
   // staff can see who is stuck at the end of the form.
   submitFailedAt       DateTime?

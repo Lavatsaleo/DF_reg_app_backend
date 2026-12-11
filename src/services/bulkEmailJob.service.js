@@ -1,7 +1,8 @@
 /*
  * Runs one bulk email send at a time in the background (test links, "finish your application"
  * reminders). Sharing one runner means the two kinds never send at the same moment, which keeps the
- * mailbox under its daily limit (a free Gmail account: about 500 recipients a day).
+ * Sightsavers (Microsoft 365) mailbox under its sending limits (about 10,000 recipients a day and 30
+ * messages a minute).
  *
  * Each run sends at most BULK_EMAIL_BATCH_SIZE emails, one at a time with BULK_EMAIL_DELAY_MS between
  * them, and stops at once if the mail server refuses the login or reports a sending limit, so nobody
@@ -22,8 +23,9 @@ function getDelayMs() {
 // Errors that mean every further email would fail too: stop rather than mark everyone failed.
 const STOP_PATTERNS = [
   { pattern: /not configured/i, message: "Email is not set up on the server (SMTP settings are missing). Nothing more was sent." },
-  { pattern: /\b535\b|invalid login|username and password not accepted|authentication/i, message: "The mail server refused the login. Check SMTP_USER and the app password, then try again." },
-  { pattern: /daily|quota|limit exceeded|too many|rate limit|\b550[ -]5\.4\.5\b|\b421[ -]4\.7\.0\b/i, message: "The mailbox reached its sending limit. Try again tomorrow; the remaining people stay on the list." },
+  { pattern: /\b535\b|invalid login|username and password not accepted|authentication/i, message: "The mail server refused the login. Check the SMTP settings (user, password or OAuth2 app), then try again." },
+  // Includes Microsoft 365's SubmissionQuotaExceeded, throttling, 5.7.708 and 4.3.2 replies.
+  { pattern: /daily|quota|limit exceeded|too many|rate limit|throttl|SubmissionQuota|RecipientRateLimit|\b5\.7\.708\b|\b4\.3\.2\b|\b550[ -]5\.4\.5\b|\b421[ -]4\.7\.0\b/i, message: "The mailbox reached its sending limit. Try again tomorrow; the remaining people stay on the list." },
 ];
 
 function getStopReason(reason) {
@@ -154,7 +156,13 @@ function stopJob(user, kind) {
   return publicJob();
 }
 
+// Whether a staff bulk send is running now (the automatic reminders wait for it to finish).
+function isRunInProgress() {
+  return Boolean(job?.running);
+}
+
 module.exports = {
+  isRunInProgress,
   getBatchSize,
   getDelayMs,
   getStopReason,

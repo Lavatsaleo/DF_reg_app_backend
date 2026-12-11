@@ -27,6 +27,16 @@ function securityHeaders(req, res, next) {
  * Fixed-window rate limiter kept in memory. Enough for a single API instance; with several
  * instances behind a load balancer each keeps its own count, so limits become per instance.
  */
+// A private address means the visitor's own address was not passed on by the proxy in front, so every
+// visitor would share one set of rate limits (and one person could block codes for everyone).
+const PRIVATE_ADDRESS = /^(?:::ffff:)?(?:10\.|127\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)|^(?:::1$|f[cd])/i;
+let warnedAboutPrivateAddress = false;
+function warnIfClientAddressMissing(req) {
+  if (warnedAboutPrivateAddress || !isProduction() || !PRIVATE_ADDRESS.test(String(req.ip || ""))) return;
+  warnedAboutPrivateAddress = true;
+  console.warn("[rate-limit] Requests arrive from a private address, so visitors' own addresses are not reaching the API and they all share the same rate limits. Make the proxy in front of the site send X-Forwarded-For, or set TRUST_PROXY to the number of proxies.", { ip: req.ip });
+}
+
 function createRateLimiter({ name, windowMs, max, key = () => "", message }) {
   const hits = new Map();
 
@@ -41,6 +51,7 @@ function createRateLimiter({ name, windowMs, max, key = () => "", message }) {
   function limiter(req, res, next) {
     // Local load testing only; limits always apply in production.
     if (process.env.DISABLE_RATE_LIMITS === "true" && !isProduction()) return next();
+    warnIfClientAddressMissing(req);
 
     const now = Date.now();
     const entryKey = `${req.ip}|${key(req)}`;
@@ -70,6 +81,8 @@ function createRateLimiter({ name, windowMs, max, key = () => "", message }) {
 
 const MINUTE = 60 * 1000;
 const lowerCaseEmail = (req) => String(req.body?.email || "").trim().toLowerCase();
+// What a code is for: the private invitation link, or the reference, phone or email typed in.
+const codeSubject = (req) => String(req.params?.token || req.body?.identifier || "").trim().toLowerCase().slice(0, 200);
 
 const rateLimits = {
   // Broad ceiling for any API call from one address.
@@ -94,18 +107,35 @@ const rateLimits = {
     max: 30,
     message: "Too many lookups. Please wait 15 minutes and try again.",
   }),
-  // Each request emails a code, so keep this low; codes themselves lock after 5 wrong guesses.
+  // Codes are counted per person (address and details typed in), because many people share one
+  // address on mobile networks and in cyber cafes. The code service also limits each application to
+  // one code a minute and 5 an hour, and each code locks after 5 wrong guesses. The per-address
+  // ceilings stop one connection trying many people's details.
   verificationCodeRequest: createRateLimiter({
     name: "verification-code-request",
     windowMs: 15 * MINUTE,
-    max: 10,
+    max: 8,
+    key: codeSubject,
     message: "Too many code requests. Please wait 15 minutes and try again.",
+  }),
+  verificationCodeRequestByAddress: createRateLimiter({
+    name: "verification-code-request-ip",
+    windowMs: 15 * MINUTE,
+    max: 100,
+    message: "Too many code requests from this internet connection. Please wait 15 minutes and try again.",
   }),
   verificationCodeVerify: createRateLimiter({
     name: "verification-code-verify",
     windowMs: 15 * MINUTE,
     max: 30,
+    key: codeSubject,
     message: "Too many attempts. Please wait 15 minutes and try again.",
+  }),
+  verificationCodeVerifyByAddress: createRateLimiter({
+    name: "verification-code-verify-ip",
+    windowMs: 15 * MINUTE,
+    max: 300,
+    message: "Too many attempts from this internet connection. Please wait 15 minutes and try again.",
   }),
   draftSave: createRateLimiter({ name: "draft-save", windowMs: 15 * MINUTE, max: 300 }),
   // Country offices and cyber cafes submit for many applicants from one internet connection.

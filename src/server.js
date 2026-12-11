@@ -15,6 +15,7 @@ if (process.env.NODE_ENV === "production" && process.env.BOOTSTRAP_ADMIN_TOKEN) 
 const { ensureDocumentBucket } = require("./services/storageSetup.service");
 const { scheduleDraftRetention } = require("./services/draftRetention.service");
 const { scheduleExpiredTestFinalization } = require("./controllers/basicSkillsTest.controller");
+const { scheduleAutoReminders } = require("./services/autoReminder.service");
 
 const PORT = process.env.PORT || 5000;
 
@@ -24,6 +25,8 @@ if (process.env.NODE_ENV !== "test") {
   scheduleDraftRetention();
   // Scores skills tests whose 45 minutes ran out while the applicant was away.
   scheduleExpiredTestFinalization();
+  // Daily reminders: unfinished applications, skills tests and participant registrations.
+  scheduleAutoReminders();
 }
 
 app.listen(PORT, () => {
