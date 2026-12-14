@@ -27,6 +27,8 @@ const {
   isActiveIdentityConflict,
 } = require("../utils/applicationIdentity");
 const { sendApplicationOutcome } = require("../services/applicationOutcome.service");
+const { sendSubmittedForYouEmail } = require("../services/staffSubmission.service");
+const { requireApplicationConsent } = require("../middleware/consent.middleware");
 const { createDraftToken, hashDraftToken, draftTokenMatches } = require("../utils/draftAccess");
 const { COUNTRY_DIAL_CODES } = require("../data/administrativeLocations");
 const { normalizeContactNumber, normalizeEmail } = require("../utils/normalizers");
@@ -1821,7 +1823,9 @@ async function submitRegistration(req, res) {
         data: {
           applicantId: createdApplicant.id,
           status: "SUBMITTED",
-          note: "Application submitted by applicant.",
+          note: req.staffSubmission
+            ? `Submitted by ${req.staffSubmission.byName} (staff) on the applicant's behalf from their saved application ${req.staffSubmission.draftReference}, after the applicant's own attempts to submit failed. The answers and signed consent are the applicant's own; no documents were attached.`
+            : "Application submitted by applicant.",
         },
       });
 
@@ -1876,7 +1880,9 @@ async function submitRegistration(req, res) {
       // when this device holds its token, so nobody can close someone else's draft.
       const draftMatchConditions = [];
 
-      if (submittedDraftReference && submittedDraftToken) {
+      if (req.staffSubmission?.draftId) {
+        draftMatchConditions.push({ id: req.staffSubmission.draftId });
+      } else if (submittedDraftReference && submittedDraftToken) {
         const submittedDraft = await tx.registrationDraft.findUnique({ where: { draftReference: submittedDraftReference } });
         if (draftTokenMatches(submittedDraft, submittedDraftToken)) {
           draftMatchConditions.push({ id: submittedDraft.id });
@@ -2497,6 +2503,161 @@ function checkDraftForSubmission(answers = {}, pathway = "PHYSICAL_ACADEMY") {
   return { countryOpen: isCountryOpen(country), problems };
 }
 
+// Consent answers the form adds to every submission (they are not questions on the form itself).
+const SUPPLEMENTAL_CONSENT_RESPONSES = [
+  ["CONSENT_VERSION", "Consent version", "Consent", "TEXT"],
+  ["CONSENT_NAME_ID_CODE", "Applicant full name", "Consent", "TEXT"],
+  ["CONSENT_SIGNED_DATE", "Consent date", "Consent", "DATE"],
+  ["CONSENT_SIGNATURE_METHOD", "Applicant signature method", "Consent", "TEXT"],
+  ["CONSENT_SIGNATURE_DATA", "Applicant electronic signature", "Consent", "LONG_TEXT"],
+  ["CONSENT_CONTACT_CONTEXT", "Consent contact context", "Consent", "TEXT"],
+  ["CONSENT_CONTACTS_AT_SIGNING", "Contacts displayed at consent", "Consent", "LONG_TEXT"],
+  ["CONSENT_SUPPORT_REQUEST_NAME", "Name for consent explanation request", "Consent", "TEXT"],
+  ["CONSENT_SUPPORT_REQUEST_PHONE", "Contact number for consent explanation request", "Consent", "PHONE"],
+  ["CONSENT_SUPPORT_REQUEST_ACCOMMODATION", "Reasonable accommodation required for consent explanation", "Consent", "LONG_TEXT"],
+  ["CONSENT_COMPLETED_SELF", "Did you complete this consent section yourself?", "Consent assistance", "SINGLE_SELECT"],
+  ["CONSENT_ASSISTANT_NAME", "Full name of person who provided assistance", "Consent assistance", "TEXT"],
+  ["CONSENT_ASSISTANT_RELATIONSHIP", "Relationship to applicant", "Consent assistance", "SINGLE_SELECT"],
+  ["CONSENT_ASSISTANT_RELATIONSHIP_OTHER", "Other relationship, please specify", "Consent assistance", "TEXT"],
+  ["CONSENT_ASSISTANCE_TYPES", "Type of assistance provided", "Consent assistance", "MULTI_SELECT"],
+  ["CONSENT_ASSISTANCE_TYPE_OTHER", "Other assistance, please specify", "Consent assistance", "TEXT"],
+  ["CONSENT_ASSISTANCE_LANGUAGE", "Language or communication method used", "Consent assistance", "TEXT"],
+  ["CONSENT_ASSISTANT_SIGNATURE_METHOD", "Assistant signature method", "Consent assistance", "TEXT"],
+  ["CONSENT_ASSISTANT_SIGNATURE_DATA", "Assistant electronic signature", "Consent assistance", "LONG_TEXT"],
+  ["CONSENT_ASSISTANCE_DATE", "Date assistance was provided", "Consent assistance", "DATE"],
+].map(([questionCode, questionText, section, responseType]) => ({ questionCode, questionText, section, responseType }));
+
+function hasAnswer(value) {
+  return value !== undefined && value !== null && value !== "" && !(Array.isArray(value) && value.length === 0);
+}
+
+// The answers a saved application would send when its owner presses Submit (as the form builds them).
+function buildSubmissionFromDraft(draft) {
+  const pathway = normalizePathway(draft.pathway);
+  const answers = draft.answers && typeof draft.answers === "object" && !Array.isArray(draft.answers) ? draft.answers : {};
+  const answerResponses = buildResponsesFromAnswerObject(answers);
+  const responses = getApplicationQuestionsForPathway(pathway)
+    .filter((question) => (question.hiddenFromApplicant ? hasAnswer(answers[question.questionCode]) : isQuestionVisible(question, answerResponses)))
+    .map((question) => ({
+      questionCode: question.questionCode,
+      questionNumber: question.questionNumber,
+      questionText: question.questionText,
+      section: question.section,
+      responseType: question.responseType,
+      answer: answers[question.questionCode] === undefined ? null : answers[question.questionCode],
+    }));
+  const included = new Set(responses.map((response) => response.questionCode));
+  for (const item of SUPPLEMENTAL_CONSENT_RESPONSES) {
+    if (!included.has(item.questionCode) && hasAnswer(answers[item.questionCode])) {
+      responses.push({ ...item, questionNumber: null, answer: answers[item.questionCode] });
+    }
+  }
+  return {
+    pathway,
+    registrationMode: pathway === "PHYSICAL_ACADEMY" ? "PHYSICAL" : ["VIRTUAL_ACADEMY", "DIGITAL_ENTREPRENEURSHIP"].includes(pathway) ? "VIRTUAL" : "UNKNOWN",
+    documentType: draft.documentType || "DISABILITY_DOCUMENT",
+    responses,
+  };
+}
+
+// Runs a request through the given handlers (middleware style) and returns the reply instead of sending it.
+async function runHandlers(req, handlers) {
+  const reply = { statusCode: 200, body: null };
+  const res = {
+    status(code) { reply.statusCode = code; return res; },
+    json(body) { reply.body = body; return res; },
+    set() { return res; },
+  };
+  for (const handler of handlers) {
+    let advanced = false;
+    await handler(req, res, () => { advanced = true; });
+    if (!advanced || reply.body) break;
+  }
+  return reply;
+}
+
+function staffSubmitError(statusCode, message) {
+  return Object.assign(new Error(message), { statusCode });
+}
+
+/*
+ * Staff submit an application for someone whose own attempts to submit keep failing (for example a
+ * network or firewall problem on their side). The saved answers and signed consent are the person's
+ * own; the same checks, eligibility screening, skills test invitation and duplicate rules apply as when
+ * they press Submit. No documents are attached (they are only sent with the person's own Submit).
+ * Allowed only after at least one failed attempt has been recorded, so staff never submit an
+ * application the person has not tried to send themselves.
+ * country: limit to one country (null = any, super admins only).
+ */
+async function submitSavedApplicationForApplicant(draftReference, { staffUser, country = null }) {
+  const reference = String(draftReference || "").trim().toUpperCase();
+  const draft = reference.startsWith("DRAFT-")
+    ? await prisma.registrationDraft.findUnique({ where: { draftReference: reference } })
+    : null;
+  const answers = draft?.answers && typeof draft.answers === "object" ? draft.answers : {};
+  const draftCountry = typeof answers.COUNTRY === "string" ? answers.COUNTRY.trim() : "";
+  if (!draft || draft.status !== "INCOMPLETE" || (country && draftCountry.toLowerCase() !== String(country).toLowerCase())) {
+    throw staffSubmitError(404, "That unfinished application was not found. It may already have been submitted or deleted.");
+  }
+  if (!(draft.submitFailureCount > 0)) {
+    throw staffSubmitError(409, "This can only be done after the person has pressed Submit themselves and it failed. Ask them to try once; if it fails, it is recorded here.");
+  }
+  const check = checkDraftForSubmission(answers, draft.pathway);
+  if (!check.countryOpen) throw staffSubmitError(409, `Applications for ${draftCountry || "this country"} are not open yet.`);
+  if (check.problems.length) {
+    throw staffSubmitError(409, "Some saved answers would be refused, so it cannot be submitted. The person needs to correct them first (see the list on this page).");
+  }
+
+  const byName = String(staffUser?.fullName || staffUser?.email || "a staff member").slice(0, 120);
+  const submission = buildSubmissionFromDraft(draft);
+  const req = {
+    body: { ...submission, draftReference: reference },
+    files: [],
+    staffSubmission: { draftId: draft.id, draftReference: reference, byName },
+  };
+  const reply = await runHandlers(req, [requireApplicationConsent, submitRegistration]);
+  const body = reply.body || {};
+
+  if (reply.statusCode === 409 && body.duplicate) {
+    throw staffSubmitError(409, "This person already has an application (same email, phone number or ID number), so a second one cannot be submitted.");
+  }
+  if (reply.statusCode >= 400) {
+    const detail = [...(body.missingRequiredQuestions || []), ...(body.invalidQuestions || [])]
+      .map((item) => item?.questionText || item?.questionCode).filter(Boolean).slice(0, 5).join(", ");
+    throw staffSubmitError(reply.statusCode >= 500 ? 500 : 409, `It could not be submitted: ${body.message || "the server refused it"}${detail ? ` (${detail})` : ""}`);
+  }
+
+  // Submitting closes the saved application and links it to the new one (also when not eligible).
+  const closed = await prisma.registrationDraft.findUnique({ where: { id: draft.id }, select: { submittedApplicantId: true } });
+  const applicant = closed?.submittedApplicantId
+    ? await prisma.applicant.findUnique({ where: { id: closed.submittedApplicantId } })
+    : null;
+
+  // Not eligible: the result email already went to them. Otherwise tell them it was sent and what is next.
+  let confirmation = { sent: false, status: "NOT_NEEDED" };
+  if (applicant && applicant.status !== "INELIGIBLE") {
+    confirmation = await sendSubmittedForYouEmail(applicant, {
+      testEmailSent: Boolean(body.testInvitationEmailSent),
+      supportEmail: getSupportEmail(applicant.country),
+    });
+  }
+
+  console.info("[registration] submitted by staff for the applicant", {
+    draftReference: reference, applicantId: applicant?.id || null, status: body.status, by: staffUser?.id || null, confirmationEmail: confirmation.status,
+  });
+
+  return {
+    applicantId: applicant?.id || null,
+    applicationReference: applicant?.applicationReference || null,
+    status: body.status,
+    // Eligible Digital Entrepreneurship applications go straight to the committee.
+    toCommittee: applicant?.pathway === "DIGITAL_ENTREPRENEURSHIP" && applicant?.screeningStatus === "ELIGIBLE",
+    testInvitationEmailSent: Boolean(body.testInvitationEmailSent),
+    confirmationEmail: confirmation,
+    email: applicant?.email || null,
+  };
+}
+
 module.exports = {
   submitRegistration,
   getApplicants,
@@ -2509,6 +2670,8 @@ module.exports = {
   reportSubmitFailure,
   recordSubmitRefusals,
   checkDraftForSubmission,
+  submitSavedApplicationForApplicant,
+  buildSubmissionFromDraft,
   // Exported for the tests.
   getContactNumberCandidates,
   looksLikePhoneNumber,

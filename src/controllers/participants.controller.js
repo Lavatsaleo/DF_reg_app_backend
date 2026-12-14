@@ -848,6 +848,8 @@ async function getUnfinishedApplication(req, res) {
         submitFailure: draft.submitFailureCount > 0
           ? { at: draft.submitFailedAt, reason: draft.submitFailureReason, count: draft.submitFailureCount }
           : null,
+        // Staff may submit it for the person once their own Submit has failed and the answers pass.
+        canSubmitForApplicant: draft.submitFailureCount > 0 && check.countryOpen && check.problems.length === 0 && !draft.alreadyApplied,
         submitCheck: {
           countryOpen: check.countryOpen,
           problems: check.problems.slice(0, 50).map((item) => ({
@@ -869,8 +871,25 @@ async function getUnfinishedApplication(req, res) {
   }
 }
 
+// POST /api/participants/drafts/:draftReference/submit: staff submit a saved application whose owner's
+// own Submit keeps failing. The answers and consent are theirs; see submitSavedApplicationForApplicant.
+async function submitUnfinishedApplication(req, res) {
+  try {
+    const country = isSuperAdmin(req.user) ? null : getUnfinishedScope(req.user);
+    const { submitSavedApplicationForApplicant } = require("./registration.controller");
+    const result = await submitSavedApplicationForApplicant(req.params.draftReference, { staffUser: req.user, country });
+    return res.status(201).json({ success: true, ...result });
+  } catch (error) {
+    const status = error instanceof RequestError ? error.status : error.statusCode;
+    if (status && status < 500) return res.status(status).json({ success: false, message: error.message });
+    console.error("Submitting an unfinished application for the applicant failed:", error);
+    return res.status(500).json({ success: false, message: error.statusCode ? error.message : "The application could not be submitted. Please try again." });
+  }
+}
+
 module.exports = {
   STAGES,
+  submitUnfinishedApplication,
   updateParticipantEmail,
   resendOutcomeEmail,
   listParticipants,

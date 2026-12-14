@@ -5,6 +5,7 @@ const {
   listParticipants,
   getParticipantProfile,
   getUnfinishedApplication,
+  submitUnfinishedApplication,
   downloadParticipantDocument,
   resendOutcomeEmail,
   updateParticipantEmail,
@@ -17,6 +18,8 @@ router.use(requireAuth, requireRoles("ADMIN", "COUNTRY_ADMIN"));
 router.get("/", listParticipants);
 // An application someone started and has not submitted (before /:participantId).
 router.get("/drafts/:draftReference", getUnfinishedApplication);
+// Submit it for the person when their own Submit keeps failing (the answers and consent are theirs).
+router.post("/drafts/:draftReference/submit", rateLimits.adminPasswordReset, submitUnfinishedApplication);
 router.get("/:participantId", getParticipantProfile);
 router.get("/:participantId/documents/:documentId", downloadParticipantDocument);
 router.post("/:participantId/outcome-email", rateLimits.adminPasswordReset, resendOutcomeEmail);
